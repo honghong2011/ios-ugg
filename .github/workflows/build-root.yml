@@ -67,11 +67,31 @@ jobs:
           df -h /
 
       - name: Install the toolchain
+        # apt-get against Ubuntu's mirrors is the one step here that fails for
+        # reasons outside this repository: run 46244397709 died on three 503s
+        # from security.ubuntu.com, after the kernel and root work had been
+        # fine in the previous run. Retry a few times so a transient CDN
+        # hiccup does not cost 40 minutes.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq rsync hfsprogs android-sdk-libsparse-utils \
-            llvm cmake ninja-build libfuse3-dev zlib1g-dev libbz2-dev libssl-dev \
-            git unzip python3 curl
+          set -o pipefail
+          sudo apt-get update -qq || sudo apt-get update || true
+          ok=0
+          for attempt in 1 2 3; do
+            if sudo apt-get install -y -qq rsync hfsprogs android-sdk-libsparse-utils \
+                 llvm cmake ninja-build libfuse3-dev zlib1g-dev libbz2-dev libssl-dev \
+                 git unzip python3 curl; then
+              ok=1
+              break
+            fi
+            echo "apt-get install failed (attempt ${attempt}/3); refreshing lists"
+            sleep $((attempt * 10))
+            sudo apt-get update -qq || true
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error title=apt::apt-get install failed after 3 attempts"
+            echo "Not a code problem: check https://status.ubuntu.com and re-run."
+            exit 1
+          fi
           # hfsplus is a module on ubuntu-24.04 and modprobe works on the runner
           sudo modprobe hfsplus
           grep -i hfsplus /proc/modules || echo 'hfsplus not listed in /proc/modules'
