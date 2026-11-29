@@ -289,8 +289,21 @@ def main():
     print('  leaves walked: %d' % visited)
     print('NOT FOUND: %s' % target)
     print()
-    print('=> the path is absent from this image. errno 5 on the phone would then')
-    print('   mean something other than "the catalog failed to read the node".')
+    # A walk that reached no leaves has not learned that the path is absent --
+    # it has learned that this parser could not walk this tree. Saying 'the path
+    # is absent' from that is how the 2026-11-29 build reported /sbin/launchd
+    # missing from an image whose launchd boots: the gate above says present,
+    # and the file is 541600 bytes of Mach-O. Absence is only a valid conclusion
+    # if the walk actually reached leaves and read their records.
+    if visited == 0:
+        print('=> INCONCLUSIVE: the descent reached no leaf nodes at all, so this')
+        print('   tool cannot say whether the path exists. The tree parser stopped')
+        print('   at the index level; that is a defect in this script, not in the')
+        print('   image. Do not read this as "the file is missing".')
+        return 3
+    print('=> the walk read %d leaf node(s) and did not find the path, so it is')
+    print('   absent from the catalog as this parser reads it. If launchd still')
+    print('   boots on the phone, suspect this parser before the image.')
     return 1
 
 

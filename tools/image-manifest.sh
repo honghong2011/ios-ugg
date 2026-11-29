@@ -87,16 +87,24 @@ bad=0
     # iOS 16 is on the order of a GiB, and an empty file would pass any "exists" test.
     cache="$ROOT/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
     if [ -f "$cache" ]; then
-        csz=$(wc -c < "$cache" 2>/dev/null || echo 0)
+        # Measure the WHOLE DIRECTORY, not just the main file. On this iOS the
+        # cache is split into 44 pieces and dyld_shared_cache_arm64 is only a
+        # 384 KiB header, so measuring that file alone reports 0 MiB for a
+        # complete 3176 MiB cache. mkiosroot.sh was fixed for exactly this and
+        # the manifest was left behind -- it printed the same false warning on
+        # every build since.
+        csz=$(find "$ROOT/System/Library/Caches/com.apple.dyld" -type f \
+                 -printf "%s\n" 2>/dev/null | awk '{s+=$1} END {print s+0}')
+        cn=$(find "$ROOT/System/Library/Caches/com.apple.dyld" -type f 2>/dev/null | wc -l | tr -d " ")
         # The magic is the stronger signal. A real cache begins "dyld_v1" followed by
         # the architecture; a 4-byte "dyld" is a stub. Checking size alone would let a
         # stub through if it were padded.
         cmagic=$(dd if="$cache" bs=1 count=7 2>/dev/null | od -An -tc | tr -d " \n")
-        echo "# dyld shared cache: ${csz} bytes, magic ${cmagic}"
+        echo "# dyld shared cache: ${csz} bytes in ${cn} file(s), magic ${cmagic}"
         if [ "$csz" -lt 104857600 ]; then
-            echo "#   ^ WARNING: under 100 MiB. An iOS 16 arm64 cache is ~1 GiB;"
-            echo "#     a small one means libSystem will not resolve and launchd"
-            echo "#     will fail after exec succeeds."
+            echo "#   ^ WARNING: the whole cache directory is under 100 MiB. A real"
+            echo "#     iOS 16 arm64 cache is ~3 GiB over ~44 files; a small one means"
+            echo "#     libSystem will not resolve and launchd will fail after exec."
         fi
         case "$cmagic" in
             *d*y*l*d*_*v*1*) : ;;

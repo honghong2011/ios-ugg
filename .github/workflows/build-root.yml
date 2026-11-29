@@ -228,8 +228,14 @@ jobs:
           # catalog, which would change what to fix.
           for p in /sbin/launchd /usr/lib/dyld; do
             echo "--- catalog lookup: $p"
-            python3 ./tools/hfs-find.py work/ios16-root.img "$p" >> boot-files.txt 2>&1 \
-              || echo "::warning title=catalog-lookup::could not resolve $p"
+            python3 ./tools/hfs-find.py work/ios16-root.img "$p" >> boot-files.txt 2>&1
+            rc=$?
+            case $rc in
+              0) : ;;
+              3) echo "::warning title=catalog-lookup::$p INCONCLUSIVE -- the walk reached no leaves, so this says nothing about the image" ;;
+              1) echo "::warning title=catalog-lookup::$p not found by a walk that DID reach leaves" ;;
+              *) echo "::warning title=catalog-lookup::$p check errored (exit $rc)" ;;
+            esac
           done
           # Where the dyld shared cache actually lives. The manifest only sees the
           # final tree; this records the candidates too, because a 384 KiB stub with

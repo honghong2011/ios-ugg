@@ -93,7 +93,18 @@ def find_container(root, kind, identifier):
 def activation(root):
     c = find_container(root, 'Data/System', 'com.apple.mobileactivationd')
     if c is None:
-        print('warning: no mobileactivationd system container in the image; skipped data ark')
+        # This is not cosmetic. Without the container the data ark is never
+        # written, so mobileactivationd has no seeded '-ActivationState
+        # Activated' record and has to rely entirely on the /chosen
+        # certificate-*-status properties (mkadt_ugg.py) to take its native
+        # Hactivation branch. sweet's working image HAD the container: its
+        # data ark lives at
+        #   private/var/containers/Data/System/D90C94C4-.../Library/internal/
+        # Our containers() creates the parent directories but no per-app
+        # container, so this branch never runs. Say so loudly: a silent skip
+        # here looks identical to success in the log.
+        print('NOTE: no mobileactivationd container -> data ark NOT seeded.')
+        print('      Activation depends on the ADT Hactivation branch alone.')
         return
     d = os.path.join(c, 'Library/internal')
     os.makedirs(d, exist_ok=True)
