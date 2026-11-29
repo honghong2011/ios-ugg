@@ -45,6 +45,55 @@
 现在一次补齐，理论上省掉 2-3 轮「建镜像→下载 5 GB→刷机→上机」的循环。
 
 ---
+### 第 64 轮补 3（18:10）-- **CI 成功！三个预置项全部实测落地**
+
+run **46246151318**（39 分 13 秒，全绿）。artifact `image-check` 的实证：
+
+```
+present  private/var/keybags/systembag.kb   (227 bytes, mode 600, 0:0(root:root))
+present  private/var/db/diagnostics          (directory)
+present  private/var/db/uuidtext             (directory)
+present  private/var/db/diagnostics/timesync (directory)
+present  private/var/db/diagnostics/.migrated          (272:272)
+present  private/var/db/uuidtext/.migrated             (272:272)
+present  private/var/db/diagnostics/timesync/.migrated (272:272)
+present  usr/lib/libobjc-trampolines.dylib   (68080 bytes, exec)
+```
+
+cryptex 补链实测 **19 个文件**（这就是“具体缺哪些只有构建时才知道”的答案）：
+
+```
+OS: /usr/lib/libffi-trampolines.dylib
+OS: /usr/lib/libobjc-trampolines.dylib
+OS: /usr/lib/libstdc++.6.0.9.dylib
+OS: /usr/lib/libstdc++.6.dylib
+OS: /usr/lib/libstdc++.dylib
+OS: /System/DriverKit/.../dyld_shared_cache_arm64(+.symbols)
+App: /usr/libexec/{safarifetcherd,webinspectord,webpushd,...} 等 10 个
+App: /System/Library/CoreServices/SafariSupport.bundle/...
+```
+
+共享缓存 44 文件 / **3176 MiB**，主文件 magic `dyld_v1arm64`。
+
+### ⚠️ 新镜像的 extents 变了（刷后验证必须用新值）
+
+| | ext1 | ext2 | ext3 |
+|---|---|---|---|
+| 旧镜像 | 211840 | 1138210 | 1729287 |
+| **新镜像** | **212040** | **1139085** | **1729667** |
+
+cryptex 补链 + logd 目录改变了卷布局。`check-nodes.py` 原来硬编码旧值，
+刷完会误报“刷写没落地”——已改为不硬编码（commit `c994e41`）：
+
+```
+python check-nodes.py --image ios16-root.simg      # 从镜像读 extents
+python check-nodes.py --extents "..."             # 从卡上读（read-card-header 会打印现成命令行）
+```
+
+回归测试：旧表下四个节点仍解析为 1734885/1734925/1735473/1735567；
+新表下统一偏移 380 块，等于 ext3 起点差（1729667-1729287）。
+
+---
 ### 第 64 轮补 2（17:05）-- 两次 CI 失败：一次是真 bug，一次是外部 503
 
 | run | 失败步骤 | 真正原因 | 处理 |
