@@ -93,14 +93,23 @@ copy "$work/appos/root" "$work/root/private/preboot/Cryptexes/App"
 # after early boot. Here both cryptexes are plain directories inside the one
 # volume, but dyld still only looks at the OS root while ignition level is 1.
 # So every file that exists in a cryptex and NOT in the OS root has to be
-# hard-linked to its root path: libobjc-trampolines.dylib,
-# libffi-trampolines.dylib, libstdc++, and the rest of that set.
+# hard-linked to its root path, or dyld will not find it through the root path.
 #
-# Without this a child process exec's and then dies with
-#   dyld: Library not loaded: /usr/lib/libobjc-trampolines.dylib
-# which reads like a broken image rather than a missing link.
+# What is known: ignition_level=1 is in the boot-args actually used on the
+# phone (107-26-11-29-15-14.txt line 722), and sweet's own notes record a
+# dlopen of /usr/lib/libobjc-trampolines.dylib failing with "no such file, not
+# in dyld cache" plus the note that "the file only exists in the OS cryptex".
+# What is NOT known: the exact set of files this particular IPSW needs linked.
+# That set is whatever this loop prints as "linked OS:/..." in the build log --
+# treat that output as the authority, not this comment. libobjc-trampolines,
+# libffi-trampolines and libstdc++ are examples from sweet, not a checklist.
 # ---------------------------------------------------------------------------
-cryptex_links=0
+# The list of linked paths is an observation, and the set differs per IPSW.
+# It is written to $out.presets.txt so it survives the build: this repository's
+# CI job log has been returning ~100 bytes, so anything that only reaches the
+# log cannot be read back later. The workflow appends the file to boot-files.txt.
+links="$work/cryptex-links.txt"
+: > "$links"
 for c in OS App; do
 	srcroot="$work/root/private/preboot/Cryptexes/$c"
 	[ -d "$srcroot" ] || continue
@@ -114,13 +123,17 @@ for c in OS App; do
 			src="$srcroot/$f"
 			# Linux hfsplus cannot hard-link symlinks: copy those instead.
 			if sudo test -L "$src"; then sudo cp -P "$src" "$work/root/$f"; else sudo ln "$src" "$work/root/$f"; fi
-			cryptex_links=$((cryptex_links + 1))
+			echo "${c}: /${f}" >> "$links"
 		fi
-		done < "$listing"
-
+	done < "$listing"
 	rm -f "$listing"
 done
+cryptex_links=$(wc -l < "$links" | tr -d " ")
 echo "cryptex fallbacks: ${cryptex_links} path(s) linked into the OS root"
+{
+	echo "--- cryptex fallbacks (${cryptex_links} linked into the OS root)"
+	cat "$links"
+} > "$out.presets.txt"
 
 # ---------------------------------------------------------------------------
 # logd's log stores
@@ -270,9 +283,11 @@ fi
 # Directory 0700, file 0600, root:wheel, exactly as mido/sweet record.
 # ---------------------------------------------------------------------------
 #
-# The KeyBagKeys blob is "SWEET" in base64. An EMPTY <data/> is untested by
-# both upstream trees and could be rejected as an invalid bag; sweet's
-# working v3+ image and every mido image since carry this exact value.
+# The KeyBagKeys blob is "SWEET" in base64 (5 bytes). Use the value that has
+# actually booted: sweet's v3+ images and every mido image since carry exactly
+# this. An EMPTY <data/> is not proven to fail -- nothing has ever tried it --
+# but it is also the one shape neither upstream tree has booted, and there is
+# no benefit to being the first to find out.
 kbdir="$work/root/private/var/keybags"
 sudo install -d -m 0700 -o 0 -g 0 "$kbdir"
 printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \

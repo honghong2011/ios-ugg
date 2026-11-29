@@ -189,6 +189,15 @@ jobs:
           # the 5.8 GB of parts.
           sh ./tools/check-boot-files.sh work/mnt 2>&1 | tee boot-files.txt
           sh ./tools/image-manifest.sh work/mnt work/image-manifest.txt 2>&1 | tee -a boot-files.txt
+          # mkiosroot.sh writes the list of cryptex files it linked into the OS
+          # root next to the image. That list is the only record of what this
+          # IPSW happened to need, and it differs per build -- put it in the
+          # artifact, because the job log is not reliably readable here.
+          if [ -f work/ios16-root.img.presets.txt ]; then
+            cat work/ios16-root.img.presets.txt >> boot-files.txt
+          else
+            echo '--- cryptex fallbacks: mkiosroot.sh wrote no presets file' >> boot-files.txt
+          fi
           # Resolve the two paths the kernel actually tries to exec. This walks the
           # catalog the same way the kernel does, so it answers 'is the file there
           # and is it a Mach-O' rather than 'a file with that name exists somewhere'.
