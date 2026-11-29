@@ -45,6 +45,57 @@
 现在一次补齐，理论上省掉 2-3 轮「建镜像→下载 5 GB→刷机→上机」的循环。
 
 ---
+### 第 64 轮补 4（18:20）-- **刷之前把镜像体检了一遍：可以刷，同时修掉三个假警报**
+
+结论：**镜像内容没问题，`46246151318` 这份可以直接刷。**
+我改的四处全部是「报告/工具」层面，不改变镜像字节。
+
+### 已确认镜像里该有的都在（artifact 实证）
+
+| 项 | 状态 |
+|---|---|
+| keybag | `227 bytes, mode 600, root:root` ✅ |
+| logd 三目录 + `.migrated` | 全在，owner 272:272 ✅ |
+| cryptex 补链 | **19 个文件**已链入 ✅ |
+| dyld 共享缓存 | **44 文件 / 3176 MiB**，magic `dyld_v1arm64` ✅ |
+| launchd / dyld | 541600 / 922912 bytes，0755 root:root，Mach-O ✅ |
+
+### 修掉三个「报告在说谎」（commit `0443b39`）
+
+**1. `image-manifest.sh` 量错了共享缓存** —— 只量主文件（384 KiB 的头），
+把 3176 MiB 的完整缓存报成「393216 bytes，WARNING 会解析不了 libSystem」。
+和 `mkiosroot.sh` 第 61 轮修过的是同一个 bug，manifest 漏改了。现在按整个目录求和 + 报文件数。
+
+**2. `hfs-find.py` 把工具失败说成事实** —— `leaves walked: 0` 之后却打印
+「the path is absent from this image」。走不到叶子 ≠ 文件不存在。
+现在退出码 3 + `INCONCLUSIVE`，明说「是这个脚本没走通，不是镜像的问题」。
+workflow 也区分退出码 3（解析器）和 1（真没找到）。
+
+**3. `sweet-root-tweaks.py` 静默跳过 activation** —— 只打一行埋在日志里的 warning。
+现在明确两行说明：容器不存在 → data ark 没写入 → 激活完全依赖 ADT 的 Hactivation 分支。
+
+### 唯一剩下的真实不确定项：activation
+
+`containers()` 只建了 `Data/System` 这类父目录，**没有建 mobileactivationd 的 UUID 容器**，
+所以 data ark 从来没被写入过。sweet 的 v14 镜像**是有这个容器的**
+（`Data/System/D90C94C4-.../Library/internal/data_ark.plist`）。
+
+我们靠的是 ADT 里的 `certificate-production-status=0` 等四个属性走 mobileactivationd 的
+原生 Hactivation 分支。**这条理论上够，但没有实测过**。
+
+**如果开机后卡在激活/Setup 界面，第一个要查的就是这里**（不是镜像坏了）。
+
+### 另一个顺手修掉的坑：extents 不再硬编码
+
+新镜像 ext1/2/3 = `212040 / 1139085 / 1729667`（加预置后变了）。
+`check-nodes.py` 原来写死旧值，刷完会误报「刷写没落地」——
+这种假警报之前浪费过两轮。现在：
+```
+python check-nodes.py --image ios16-root.simg    # 从镜像读
+```
+回归测试通过（旧表结果不变；新表统一偏移 380 块 = ext3 起点差）。
+
+---
 ### 第 64 轮补 3（18:10）-- **CI 成功！三个预置项全部实测落地**
 
 run **46246151318**（39 分 13 秒，全绿）。artifact `image-check` 的实证：
