@@ -159,6 +159,35 @@ simg2img work/ios16-root.simg - | adb shell "dd of=/dev/block/by-name/userdata b
 ---
 
 
+## （2026-11-29 定案，第 63 轮）-- **定案：宿主机 fastboot 的 4 GiB 天花板；修法是绕开它**
+
+### 三组实测拼出来的形状
+
+1. 镜像 46018055592 在 PC 上验过：catalog 4 个 extent、20480 节点全合法；
+   19183/19203/19477/19524 四个节点里是真数据（19477 的键读得出 synonyms.linky…）。
+2. 刷完未启动的卡：卷头 4 extent + free blocks 与镜像**逐值相等**；
+   但那 4 个节点块上躺着**与上次启动逐字节相同的旧数据**。
+3. 0104 全节点扫描（更早）：ext0/ext1 全好，ext2 第一个节点起全坏，ext3 全坏。
+
+→ 好坏分界线是 **4 GiB（输出端）**。每次刷写都在同一批块上坏且坏得一样，
+  这是宿主机工具的确定性 bug，不是设备侧随机故障。
+  Minimal ADB 套装的 fastboot 停在 2014-2016 年；AOSP 的 sparse 重打包在 >4 GiB
+  镜像上的 32 位偏移问题直到 2017 年前后才修。midio 用同尺寸 sparse 刷成功，
+  差异就在刷机工具。
+
+### 修复
+
+**A（先试）**：换当前版 platform-tools 的 fastboot（15 MB 下载），同一条命令重刷；
+刷完**不 boot**，recovery 里 `read-card-header.py` + `check-nodes.py 19183 19203 19477 19524` 验证。
+
+**B（保底，已交付）**：`tools/flash-via-recovery.py`（commit 105e173）——
+TWRP 里 adb push 32 MiB 窗口 + dd conv=notrunc 写 + 写后逐窗口 md5 校验，
+完全绕开 fastboot。内置自测（合成 sparse 逐字节回放）与 46018055592 五块预检，
+预检不过不碰手机。
+
+内核与读路径全程无罪，**不需要重编内核**。
+
+---
 ## （2026-11-29 再续，第 62 轮补 2）-- **刷写确实没写那些块；镜像里是货真价实的数据**
 
 用户提供了实测，结论定死。
