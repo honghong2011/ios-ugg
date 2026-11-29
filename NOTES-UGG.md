@@ -45,6 +45,47 @@
 现在一次补齐，理论上省掉 2-3 轮「建镜像→下载 5 GB→刷机→上机」的循环。
 
 ---
+### 第 64 轮补 2（17:05）-- 两次 CI 失败：一次是真 bug，一次是外部 503
+
+| run | 失败步骤 | 真正原因 | 处理 |
+|---|---|---|---|
+| 46239989057 | Apply the bring-up tweaks | **我们自己的 bug**：keybag 写成功了，但两个读者没权限 | commit `60be540` |
+| 46244397709 | Install the toolchain | **外部原因**：security.ubuntu.com 三连 503 | commit `5339d65` 加重试 |
+
+### 失败 1 的细节（值得记）
+
+日志两半拼起来才看得懂：
+```
+Build the HFS+ root:
+  mkiosroot.sh: line 297: .../keybags/systembag.kb: Permission denied
+  system keybag: 0 bytes at private/var/keybags/systembag.kb
+Apply the bring-up tweaks:
+  present  private/var/keybags        (directory)
+  MISSING  private/var/keybags/systembag.kb
+```
+**文件其实写成功了**（0600 root，正是 keybagd 要的）。出错的是两个读者：
+1. `wc -c < file` 的重定向由**运行脚本的用户**打开，非 root 读 0600 文件失败 → 报“0 bytes”。
+2. CI 门禁 `check-boot-files.sh` **没加 sudo**，0700 目录连遍历都进不去 → 判 MISSING。
+
+修法：`sudo stat` 读大小、文件真缺失则 `exit 1`；门禁加 sudo，且**区分“不存在”和“没权限看”**
+（父目录不可搜索 → `UNREADABLE` + 退出码 3 + 提示 re-run as root）。
+
+**教训**：一个把存在的文件报成 MISSING 的检查器，比没有检查器更糟 —— 它把人引向不存在的 bug。
+
+### 这次 run 同时证明了三个预置项全部成功
+
+```
+present  private/var/db/diagnostics          (directory)
+present  private/var/db/uuidtext             (directory)
+present  private/var/db/diagnostics/timesync (directory)
+present  private/var/db/diagnostics/.migrated          (272:272)
+present  private/var/db/uuidtext/.migrated             (272:272)
+present  private/var/db/diagnostics/timesync/.migrated (272:272)
+present  usr/lib/libobjc-trampolines.dylib   (68080 bytes, exec)
+```
+→ cryptex 补链、logd 三目录 + `.migrated` **已实测通过**。
+
+---
 ### 两个大进展
 
 1. **ERR5 死了。** 换用官方 platform-tools 37.0.3 的 fastboot 重刷后：
