@@ -187,8 +187,11 @@ jobs:
           # image-manifest.sh is the audit trail -- it also records sizes, modes,
           # owners and Mach-O magic, so the answer can be re-read later without
           # the 5.8 GB of parts.
-          sh ./tools/check-boot-files.sh work/mnt 2>&1 | tee boot-files.txt
-          sh ./tools/image-manifest.sh work/mnt work/image-manifest.txt 2>&1 | tee -a boot-files.txt
+          # Run the gate as root. private/var/keybags is 0700 root:wheel, so a
+          # non-root checker cannot even traverse into it and reports a perfectly
+          # good keybag as MISSING -- which is exactly what run 46239989057 did.
+          sudo sh ./tools/check-boot-files.sh work/mnt 2>&1 | tee boot-files.txt
+          sudo sh ./tools/image-manifest.sh work/mnt work/image-manifest.txt 2>&1 | tee -a boot-files.txt
           # mkiosroot.sh writes the list of cryptex files it linked into the OS
           # root next to the image. That list is the only record of what this
           # IPSW happened to need, and it differs per build -- put it in the

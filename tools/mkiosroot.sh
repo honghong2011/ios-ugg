@@ -294,7 +294,15 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
 	sudo install -m 0600 -o 0 -g 0 /dev/stdin "$kbdir/systembag.kb"
-echo "system keybag: $(wc -c < "$kbdir/systembag.kb" 2>/dev/null || echo 0) bytes at private/var/keybags/systembag.kb"
+# stat, not "< file": the file is 0600 root and this script may run as a
+# normal user, in which case the shell's own redirect is what fails and the
+# report says "0 bytes" about a file that is perfectly fine.
+kbsz=$(sudo stat -c %s "$kbdir/systembag.kb" 2>/dev/null || echo MISSING)
+if [ "$kbsz" = MISSING ]; then
+	echo "ERROR: the system keybag was not written" >&2
+	exit 1
+fi
+echo "system keybag: ${kbsz} bytes at private/var/keybags/systembag.kb"
 
 df -h "$work/root"
 sudo umount "$work/root"

@@ -34,6 +34,7 @@ ROOT=${1:?usage: check-boot-files.sh IMAGE_MOUNTPOINT}
 [ -d "$ROOT" ] || { echo "not a directory: $ROOT" >&2; exit 2; }
 
 missing=0
+unreadable=0
 echo "boot-critical files under $ROOT:"
 # /bin is listed next to /bin/sh so the report can say whether the directory was
 # never populated or just lacks this entry -- those are different faults, and
@@ -61,6 +62,26 @@ for f in sbin/launchd usr/lib/dyld bin bin/sh bin/bash \
     if [ -L "$ROOT/$f" ]; then
         printf "  present  %-30s (symlink -> %s)\n" "$f" "$(readlink "$ROOT/$f")"
         continue
+    fi
+    # A file can be unreadable without being absent: private/var/keybags is
+    # 0700 root:wheel, so a non-root test -e fails on TRAVERSAL. Reporting that
+    # as MISSING is how run 46239989057 failed a build whose keybag was fine.
+    # Distinguish the two, and let the caller fix it by re-running as root.
+    if [ ! -e "$ROOT/$f" ] && [ ! -L "$ROOT/$f" ]; then
+        parent=$(dirname "$f")
+        parent_blocked=0
+        if [ -d "$ROOT/$parent" ]; then
+            if [ ! -r "$ROOT/$parent" ] || [ ! -x "$ROOT/$parent" ]; then
+                parent_blocked=1
+            fi
+        fi
+        if [ "$parent_blocked" = 1 ]; then
+            printf "  ???????  %-30s (parent %s is not searchable by uid %s)\n" \
+                "$f" "$parent" "$(id -u)"
+            echo "           ^ UNREADABLE, not missing: re-run this check as root"
+            unreadable=1
+            continue
+        fi
     fi
     if [ -e "$ROOT/$f" ]; then
         if [ -f "$ROOT/$f" ]; then
@@ -136,6 +157,14 @@ for f in sbin/launchd usr/lib/dyld bin bin/sh bin/bash \
 done
 
 echo
+# Unreadable is reported before missing: it means this run cannot answer the
+# question at all, so a MISSING verdict from it would be untrustworthy.
+if [ "$unreadable" = 1 ]; then
+    echo "RESULT: this check could not see into at least one directory."
+    echo "        Those entries are UNKNOWN, not missing. Re-run as root:"
+    echo "            sudo sh $0 $ROOT"
+    exit 3
+fi
 if [ "$missing" = 1 ]; then
     echo "RESULT: a boot-critical binary is absent from the image."
     echo "        That, not the catalog, is what errno 5 would then mean -- check"
