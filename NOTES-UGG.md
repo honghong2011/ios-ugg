@@ -1,6 +1,164 @@
 # iOS 16 on ugg (Redmi Note 5A, MSM8937) — working notes
 
-## ★★★★★ 最新（2026-11-27 21:30，第 61 轮）-- **缓存确实在，是我的校验量错了文件**
+## ★★★★★ 最新（2026-11-29，第 62 轮）-- **ERR5 定案：镜像对、读路径对，是「刷写」在 4 GiB 以上写坏了**
+
+这一轮只做分析，没改代码。依据是桌面 `107-2.txt`（268 行，最新一份 ERR5 日志）+ 本地 mido/sweet 源码。
+
+### 1. 先纠正一个长期的误解：mido 是 eMMC，而且它真的在用 eMMC 驱动
+
+`tarodib/ios-mido` 的 **`main` 分支不是 mido**，它是 `dipa-studio/ios-sweet` 的 fork
+（repo 描述原文："iOS 16 userland + XNU on Redmi Note 10 Pro (sweet, SM7150)"）。
+mido 的真身在 **`mido` 分支的 `mido/` 目录**（`mido/shim/sdhc.c`、`mido/PORTING_LOG.md`）。
+
+它的硬件表（PORTING_LOG「Device」一节）写得很清楚：
+
+```
+| Storage | eMMC, sdhci @ 0x07824900 | ios-sweet is UFS-only -> new SDHCI-MSM eMMC driver |
+```
+
+那为什么看上去像 UFS？因为 **ios-sweet 的代码里到处是 "ufs" 这个名字**，而 mido 一行都没改名：
+
+| 名字 | 实际含义 |
+|---|---|
+| `bsd/dev/sweet_ufs.c` | BSD 层块设备驱动（名字沿袭 sweet） |
+| `rd=ufsroot0` / `ufsrw=1` | 根设备名/启动参数（名字沿袭 sweet） |
+| `SWEET UFS: "userdata" ...` | 挂载时打印的那行（名字沿袭 sweet） |
+
+mido 的做法是 **只把最底下的传输层换掉**，上面一行不动（PORTING_LOG build #11 原文：
+"This is not a separate driver: everything above the transport stays, i.e. `rd=ufsroot0`,
+the `ufsrw=1` guard, the partition-bounds check ... Below it, SDHCI PIO goes through the
+buffer data port"。）
+
+所以 **我们照 mido 走是对的**，ugg 的驱动结构（同一个文件、同名的 `rd=ufsroot0`、
+自己实现 SDHCI PIO）和 mido 完全一致。
+
+### 2. SWEET / MIDO / UGG 三者的读取路径对比
+
+| | **sweet** | **mido** | **ugg（我们）** |
+|---|---|---|---|
+| SoC | SM7150 | MSM8953 | MSM8940 |
+| 存储 | **UFS 2.2** | **eMMC 5.1** | **eMMC** |
+| 控制器 | UFSHCI 2.1 @0x1d84000 | SDHCI-MSM @0x7824900(+core 0x7824000) | 同 mido |
+| 协议 | **SCSI READ(10)** + PRDT | **CMD17/CMD18 + CMD24/CMD25 + auto-CMD12** | **只发 CMD17（单扇区）** |
+| 单命令上限 | 1 MiB bounce，PRDT 256 KiB/项 | **256 扇区 = 128 KiB** | **512 B** |
+| 数据搬运 | DMA | PIO（Buffer Data Port）+ CMD13 轮询 | PIO（Buffer Data Port） |
+| 逻辑块 | 4096 | 4096（= 8 扇区） | 4096（= 8 扇区） |
+| 写同步 | — | CMD6 FLUSH_CACHE | CMD6 FLUSH_CACHE |
+
+结论：**ugg 和 mido 是同一类（SDHCI eMMC PIO），差别只在 mido 用多块、我们退化成单块。**
+sweet 是另一种硬件，它的 UFS 代码对我们没有参考价值 —— 这一点以前被 repo 名字误导过。
+
+### 3. ERR5 定案：把 107-2 日志里的「节点号 → 读块号」做线性拟合
+
+日志里 4 个坏节点各自前一条 `UGG IO`（`blk` 单位是 512 B 扇区）：
+
+| node | 日志 blk（扇区） | ÷8 = 4 KiB 块 |
+|---|---|---|
+| 19477 | 0xd3d988 | 1735473 |
+| 19524 | 0xd3dc78 | 1735567 |
+| 19203 | 0xd3c868 | 1734925 |
+| 19183 | 0xd3c728 | 1734885 |
+
+catalog 有 4 个 extent，节点 16384..20479 在 ext3，节点大小 8192 = 2 个 4 KiB 块。
+设 ext3 起点 B，则 `B + (node-16384)*2` 必须等于上表。四个式子解出来：
+
+```
+B = 1734885 - (19183-16384)*2 = 1729287
+B = 1734925 - (19203-16384)*2 = 1729287
+B = 1735473 - (19477-16384)*2 = 1729287
+B = 1735567 - (19524-16384)*2 = 1729287
+```
+
+**四个全部命中，误差 0 块。** 两点结论：
+
+1. **内核的节点→块映射完全正确**，它严格按卡上卷头写的 extents 在算 —— 地址计算这条无罪。
+   以前"偏移失步"的假设，用这份日志可以正式否掉。
+2. **卡上卷头的 ext3 = 1729287**；而 `tools/emit-flash-expectations.py` /
+   `tools/compare-volume-header.py` 里记录的"镜像 CI 构建出来的"是 1729468（第 57 轮），
+   第 60 轮又测到镜像 1729359 / 卡上 1729347。**每一次都对不上，且每次卡的卷头都在变**
+   —— 说明刷写确实在写卷头，但写进去的数据和镜像对不上。
+
+### 4. 决定性旁证：好坏的分界线正好在 4 GiB
+
+第 44 轮 0104 日志（`ugcheck=1` 走完 20480 个节点）的形状：
+
+| extent | 卷内偏移 | 结论 |
+|---|---|---|
+| ext0 | 0.70–0.76 GiB | 一个坏节点都没有 |
+| ext1 | 0.81–0.84 GiB | 一个坏节点都没有 |
+| ext2 | **4.34–4.37 GiB** | 从第一个节点 12288 就坏 |
+| ext3 | **6.60–6.63 GiB** | 全坏 |
+
+这次 107-2 也一样：≤0.75 GiB 的读全部正常（卷头、分配位图、节点 0、journal 都读对），
+6.6 GiB 的读全坏。**小边界 < 0.86 GiB、大边界 ≥ 4.34 GiB → 分界线只能是 4 GiB。**
+
+这正是 fastboot sparse 的一个老 bug 类：**>4 GiB 处 32 位偏移溢出，写进去的数据错位或丢失。**
+上游两处独立修复记录：
+
+- Qualcomm LK/aboot：`app: aboot: check for integer overflow during sparse image flash`（commit
+  4f829bb5，Change-Id Ib7b8809c）与 `app: aboot: add integer overflow check`（commit e94cbe1f，
+  Change-Id Iedc455f）；加的就是 `chunk_sz * blk_sz` 和 `total_blocks * blk_sz` 的溢出判断。
+- edk2 的 fastboot 驱动（patch 97586c62）原文：
+  "After noticing filesystem corruption on disk images after [flash] ... I dug in and found the
+  fastboot sparse file handling was seeing overflows of the Offset value"。
+
+ugg 用的是 2017 年的 LK，**大概率没有这两个修复**。
+
+### 5. 三选一的答案
+
+| 候选 | 判定 | 依据 |
+|---|---|---|
+| 镜像本身坏 | **排除** | `check-hfs-root.py --all` 按内核同样的规则走完 20480 个节点，全合法 |
+| 读路径坏 | **排除** | 本轮四点拟合 ext3=1729287 误差 0；且第 41 轮起 kernel 读到的字节 == recovery 里 dd 独立读到的字节 |
+| 刷写坏 | **唯一剩下** | 卷头对不上、4 GiB 以上整片坏 |
+
+补充：`img2simg` 把零块写成 **FILL(0)** 而不是 DONT_CARE（第 44 轮已用 AOSP 源码核实），
+所以"零块没写、旧安卓数据残留"这条**不成立**，别再走这条死路。
+
+### 6. 修复方案（按顺序，先验后刷）
+
+**第 0 步（不碰手机，5 分钟）** 确认手上的 simg 就是 CI 那份：
+`sha256sum ios16-root.simg` 对比 CI 的 `ASSEMBLED-SHA256.txt`；
+`python ugg/tools/compare-volume-header.py work/ios16-root.simg` 打镜像自己的 extents。
+
+**第 1 步（只读，不刷）** 镜像 vs 卡，同一批节点逐个比：
+
+```
+python ugg/tools/emit-flash-expectations.py work/ios16-root.simg --nodes 19183,19203,19477,19524
+python ugg/tools/check-nodes.py 19183 19203 19477 19524
+```
+
+- 若 `compare-volume-header.py` 说镜像 ext3 ≠ 1729287 → 卡上是**另一个卷**，这份镜像根本没写进去。
+- 若 ext3 相同但 16 字节对不上 → 刷写写坏了，机制就是上面那个 4 GiB 溢出。
+
+**第 2 步（修法）** 绕开 LK 的 sparse 解析，刷**真 raw**：
+
+```
+simg2img work/ios16-root.simg work/ios16-root.raw.img     # 展开成 16 GiB
+fastboot getvar partition-size:userdata
+fastboot -S 256M flash userdata work/ios16-root.raw.img
+```
+
+⚠️ 注意：历史上的 artifact `ios16-root-raw` 里装的是 `work/ios16-root.simg`，
+**不是 raw**，所以"换 raw 也一样"这个结论从来没被真正测过。
+
+**第 2b 步（raw 也不行时）** 完全绕开 fastboot，在 recovery 里流式写：
+
+```
+simg2img work/ios16-root.simg - | adb shell "dd of=/dev/block/by-name/userdata bs=1M"
+```
+
+**第 3 步（刷完先验，再开机）** 刷完不要立刻 boot，先跑一次第 1 步。
+若 16 字节全部与镜像一致 → 刷写通了，再开机；否则不用浪费一次启动。
+
+### 7. 本轮没有做的事
+
+- 没有改驱动（读路径已排除，动它是风险）。
+- 没有跑任何新写的工具（`107-2` 的数据直接用算术解出来了）。
+
+---
+
+## （2026-11-27 21:30，第 61 轮）-- **缓存确实在，是我的校验量错了文件**
 
 ### 构建失败给的答案（比成功更有价值）
 
