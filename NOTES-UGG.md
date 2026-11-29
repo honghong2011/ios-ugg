@@ -2,6 +2,49 @@
 
 ## ★★★★★ 最新（2026-11-29，第 64 轮）-- **ERR5 已过，进了用户态；新卡点是 keybagd（修复已推 CI）**
 
+### 第 64 轮补充（18:00）-- 三个预置项：另一个 Agent 的核对结论 + 我的复核
+
+另一个 Agent 指出我们的 `mkiosroot.sh` 相对 sweet 上游缺了三处。逐条到
+`ios-mido/tools/mkiosroot.sh`（= sweet 主干）和 `dipa-studio/ios-sweet` 主干核实：
+**三处全部成立**，而且是同一件事：我们重写共享缓存那一段时，把 sweet 的后两段整块删了。
+
+| 项 | sweet / mido | 我们（修前） | 后果 |
+|---|---|---|---|
+| keybag 内容 | `<data>U1dFRVQ=</data>`（=`b'SWEET'`）| `<data></data>` 空 | 未被任何构建验证过的形状 |
+| cryptex→root 补链 | 有（`for c in OS App`）| **整段缺失** | level 1 下 dyld 不搜 cryptex |
+| logd 三个目录 + `.migrated` | 有（owner `272:272`）| **整段缺失** | logd 崩溃循环 |
+
+**可直接引用的上游证据**（不是推测）：
+- `ios-mido/NOTES.md` 里 sweet 自己记过 `BUG IN LIBTRACE: Failed to migrate directory`，
+  并列出所需 uid/gid/mode；
+- 同处记录了 `/usr/lib/libobjc-trampolines.dylib` 的 dlopen 失败
+  （`no such file, not in dyld cache`）与“该文件只在 OS cryptex 里”的结论；
+- 实际启动参数含 `ignition_level=1`（`107-26-11-29-15-14.txt` 第 722 行实测）。
+
+**两处必须降级为“推断”**（另一个 Agent 也自己修正了这点，我同意）：
+1. “空 data 会被 keybagd 判无效”——**没有实测**，只是没人试过；
+   采纳 `U1dFRVQ=` 的理由是“唯一有启动证据的值”，不是“空的已证坏”。
+2. “具体缺哪些 dylib 会报 Library not loaded”——**具体清单只有构建时才知道**；
+   sweet 注释里的那几个只是例子，不是清单。
+
+### 已做（commit `8c67a18`、`7f5634d`）
+
+- `mkiosroot.sh`：keybag 改成 `U1dFRVQ=`；补回 cryptex 补链（排除共享缓存子树、
+  符号链接用 `cp -P`）；补回 logd 三目录 + `.migrated`。注释区分「已知/推断」。
+- 补链清单写入 `ios16-root.img.presets.txt`，workflow 追加进 `boot-files.txt` artifact ——
+  因为本仓 CI job log 只返回约 100 字节，只进日志的信息事后读不回来。
+- `check-boot-files.sh`：keybag 与三个 logd 目录/标记缺失 → **硬失败**；
+  `libobjc-trampolines.dylib` 只警告（有些 IPSW 可能不带）。
+- 离线验证：合成目录树跑补链逻辑 —— 只补缺失的 2 个文件、已存在的跳过、
+  共享缓存子树被排除、inode 相等证明是硬链接不占空间；空 root 跑门禁退出码 1。
+- `sweet-root-tweaks.py` 与上游**逐字节相同**，无需改动。
+
+### 这一条对「后面还会卡 2-3 关」的判断
+
+成立。三处都是**预置缺失**而非运行期 bug，mido 继承的是 sweet 修好后的脚本所以没卡过。
+现在一次补齐，理论上省掉 2-3 轮「建镜像→下载 5 GB→刷机→上机」的循环。
+
+---
 ### 两个大进展
 
 1. **ERR5 死了。** 换用官方 platform-tools 37.0.3 的 fastboot 重刷后：
