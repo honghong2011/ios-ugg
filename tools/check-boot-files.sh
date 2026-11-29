@@ -38,9 +38,14 @@ echo "boot-critical files under $ROOT:"
 # /bin is listed next to /bin/sh so the report can say whether the directory was
 # never populated or just lacks this entry -- those are different faults, and
 # "MISSING bin/sh" alone cannot tell them apart.
+# keybagd --init reads private/var/keybags/systembag.kb after the AKS stand-in
+# reports no system bag; without it the boot ends in FATAL KEYBAG ERROR: kb_load
+# and a reboot (ugg, 2026-11-29). The ADT's no-effaceable-storage makes keybagd
+# read it as a plain plist, so any well-formed plist works as the file.
 for f in sbin/launchd usr/lib/dyld bin bin/sh bin/bash \
          System/Library/xpc/launchd.plist \
-         private/var private/etc private/var/db; do
+         private/var private/etc private/var/db \
+         private/var/keybags private/var/keybags/systembag.kb; do
     # Check for a SYMLINK first. iOS makes /bin/sh a link to /bin/bash, and the
     # kernel resolves that inside the mount while a userspace stat follows an
     # absolute target against the HOST root. So [ -e ] alone reports nonsense for

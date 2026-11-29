@@ -202,6 +202,38 @@ if [ "$cache_mib" -lt 1024 ]; then
 	echo "       It should be 44 files totalling about 3.1 GiB. Check the listing above." >&2
 	exit 1
 fi
+# ---------------------------------------------------------------------------
+# System keybag
+#
+# keybagd --init asks the kernel AppleKeyStore stand-in for the system bag,
+# gets NotFound, and then loads /private/var/keybags/systembag.kb from disk.
+# Without the file it dies with FATAL KEYBAG ERROR: kb_load and the phone
+# reboots (ugg build of 2026-11-29: keybagd -> "REBOOTING INTO RECOVERY MODE").
+# sweet hit the same wall in its round 0038; the fix is the same file here.
+#
+# The ADT carries /defaults/no-effaceable-storage (mkadt.py), which makes
+# keybagd read this as a PLAIN plist instead of an effaceable-encrypted one,
+# so the file is an ordinary XML plist holding a KeyBagKeys data blob.
+# Directory 0700, file 0600, root:wheel, exactly as mido/sweet record.
+# ---------------------------------------------------------------------------
+kbdir="$work/root/private/var/keybags"
+sudo mkdir -p "$kbdir"
+sudo chmod 700 "$kbdir"
+sudo tee "$kbdir/systembag.kb" >/dev/null <<'KB'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeyBagKeys</key>
+	<data>
+	</data>
+</dict>
+</plist>
+KB
+sudo chown 0:0 "$kbdir/systembag.kb"
+sudo chmod 600 "$kbdir/systembag.kb"
+echo "system keybag: $(wc -c < "$kbdir/systembag.kb" 2>/dev/null || echo 0) bytes at private/var/keybags/systembag.kb"
+
 df -h "$work/root"
 sudo umount "$work/root"
 # Linux hfsplus decomposes some non-ASCII names (localized Shortcuts examples)
