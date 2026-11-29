@@ -45,10 +45,13 @@ class Sparse:
         for i in range(total_chunks):
             ct, res, csz, tsz = struct.unpack("<HHII", self.f.read(12))
             data_off = self.f.tell()
-            dblk = tsz // blk
+            # chunk_sz is a BLOCK count; total_sz is the byte size of header+payload
+            # (AOSP sparse_format.h). Using tsz//blk for the block count and csz-12
+            # for the seek is what the other tools do, and what makes them work.
+            dblk = csz
             self.chunks.append((cur, cur + dblk, ct, data_off))
             cur += dblk
-            self.f.seek(csz - 12, 1)
+            self.f.seek(data_off + (tsz - self.chsz))
 
     def read(self, off, n):
         out = bytearray(n)

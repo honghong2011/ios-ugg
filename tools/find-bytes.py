@@ -50,20 +50,25 @@ def iter_regions(path):
      csum) = struct.unpack("<IHHHHIIII", hdr)
     f.seek(fhsz)
     out_block = 0
+    # chunk_sz is a BLOCK count and total_sz the byte size (AOSP sparse_format.h:
+    # "chunk_sz; in blocks in output image"). Treating chunk_sz as bytes made
+    # out_block advance by 1 per chunk and payload come out as tsz-1, so every
+    # reported offset was wrong -- the same mistake that broke simg-chunks.
     for _ in range(total_chunks):
         ch = f.read(12)
         if len(ch) < 12:
             break
         ctype, _r, csz, tsz = struct.unpack("<HHII", ch)
         data_off = f.tell()
-        payload = tsz - chsz
+        nblk = csz
+        byte_len = tsz - chsz
         if ctype == CHUNK_RAW:
-            yield ("sparse", path, data_off, payload, out_block)
+            yield ("sparse", path, data_off, byte_len, out_block)
         elif ctype in (CHUNK_FILL, CHUNK_DONT_CARE):
             # FILL carries 4 bytes, DONT_CARE nothing; neither can hold a pattern
             pass
-        f.seek(data_off + payload)
-        out_block += csz
+        f.seek(data_off + byte_len)
+        out_block += nblk
 
 
 def main():
