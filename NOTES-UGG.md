@@ -1,6 +1,50 @@
 # iOS 16 on ugg (Redmi Note 5A, MSM8937) — working notes
 
-## ★★★★★ 最新（2026-11-29，第 62 轮）-- **ERR5 定案：镜像对、读路径对，是「刷写」在 4 GiB 以上写坏了**
+## ★★★★★ 最新（2026-11-29，第 64 轮）-- **ERR5 已过，进了用户态；新卡点是 keybagd（修复已推 CI）**
+
+### 两个大进展
+
+1. **ERR5 死了。** 换用官方 platform-tools 37.0.3 的 fastboot 重刷后：
+   卷头 4 extent + free blocks 与镜像逐值相等，且 19183/19203/19477/19524
+   四个节点**全部 valid**（`check-nodes.py` 实测）。根因就是 Minimal ADB 套装里
+   那个老 fastboot 的 sparse 4 GiB 天花板。
+2. **进了用户态。** 日志 `107-26-11-29-15-14.txt`：launchd (pid 1) 跑起来了，
+   dyld 共享缓存 44 个子缓存全部 map 上，launchd 早启任务依次执行（mount、
+   seputil、mobile_obliterator、FIPS POST 全过、keybagd…）。
+
+### 当前卡点：FATAL KEYBAG ERROR
+
+日志尾部：
+```
+MKB_INIT: Could not open /private/var/keybags/systembag.kb: No such file or directory
+MKB_INIT: Unable to load keybag with No Crypto: -7
+MKB_INIT: Can't load the keybag. tears in rain... Time to die
+FATAL KEYBAG ERROR: kb_load -> REBOOTING INTO RECOVERY MODE
+```
+
+**这正是 sweet 第 0038 轮撞过的同一面墙。** 根因：`tools/mkiosroot.sh` 的头部注释
+一直写着“镜像包含 /private/var/keybags/systembag.kb”，但**代码从来没创建过它**。
+ADT 侧的 `/defaults/no-effaceable-storage` 有（mkadt.py:250），缺的只是这个文件。
+
+修复（commit `ba871f4`，已推 ugg-port）：
+- `mkiosroot.sh` 现在写出 `private/var/keybags/systembag.kb`：XML plist `{KeyBagKeys: <data/>}`，
+  目录 0700 / 文件 0600 / root:wheel —— 与 sweet v3 镜像的做法一致。
+- `check-boot-files.sh` 把它列入必查项，以后构建缺了会直接失败，不会再静默放行。
+
+新镜像正在构建：**CI run 46237475052**（build-root，commit ba871f4）。
+（第一次派发的 46237419706 抢在 push 前用了旧提交，已取消。）
+
+### 下一步要做的事
+
+1. 等 CI 出镜像（`ios16-root-xz` artifact），下载、用 `check-sha256.ps1` 验。
+2. 用**新的 fastboot**（platform-tools 37.0.3，已经在用）刷这份新镜像。
+3. 刷完**不 boot**，`read-card-header.py` + `check-nodes.py 19183 19203 19477 19524` 验证。
+4. 验证通过才 `fastboot boot shim-boot-0107-notouch.img`。
+5. 下一个预期卡点：keybagd 过后可能轮到 launchd_cache_loader/AMFI 或 backboardd，
+   取日志继续。
+
+---
+## （2026-11-29，第 62 轮）-- **ERR5 定案：镜像对、读路径对，是「刷写」在 4 GiB 以上写坏了**
 
 这一轮只做分析，没改代码。依据是桌面 `107-2.txt`（268 行，最新一份 ERR5 日志）+ 本地 mido/sweet 源码。
 
