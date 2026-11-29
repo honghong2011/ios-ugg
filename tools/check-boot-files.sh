@@ -45,7 +45,13 @@ echo "boot-critical files under $ROOT:"
 for f in sbin/launchd usr/lib/dyld bin bin/sh bin/bash \
          System/Library/xpc/launchd.plist \
          private/var private/etc private/var/db \
-         private/var/keybags private/var/keybags/systembag.kb; do
+         private/var/keybags private/var/keybags/systembag.kb \
+         private/var/db/diagnostics private/var/db/uuidtext \
+         private/var/db/diagnostics/timesync \
+         private/var/db/diagnostics/.migrated \
+         private/var/db/uuidtext/.migrated \
+         private/var/db/diagnostics/timesync/.migrated \
+         usr/lib/libobjc-trampolines.dylib; do
     # Check for a SYMLINK first. iOS makes /bin/sh a link to /bin/bash, and the
     # kernel resolves that inside the mount while a userspace stat follows an
     # absolute target against the HOST root. So [ -e ] alone reports nonsense for
@@ -94,6 +100,25 @@ for f in sbin/launchd usr/lib/dyld bin bin/sh bin/bash \
         echo "  MISSING  $f"
         case "$f" in
             sbin/launchd|usr/lib/dyld) missing=1 ;;
+            # mkiosroot.sh creates these unconditionally, so their absence means
+            # the build changed or a section was dropped -- fail rather than warn.
+            # Both were silently missing in the 2026-11-29 image and each one
+            # costs a boot to discover on the phone.
+            private/var/keybags/systembag.kb)
+                echo "           ^ keybagd dies with FATAL KEYBAG ERROR without it"
+                missing=1 ;;
+            private/var/db/diagnostics|private/var/db/uuidtext|private/var/db/diagnostics/timesync)
+                echo "           ^ logd crash-loops with 'BUG IN LIBTRACE: Failed to migrate directory'"
+                missing=1 ;;
+            private/var/db/diagnostics/.migrated|private/var/db/uuidtext/.migrated|private/var/db/diagnostics/timesync/.migrated)
+                echo "           ^ without this marker logd tries to migrate the directory"
+                missing=1 ;;
+            usr/lib/libobjc-trampolines.dylib)
+                # Comes from the cryptex fallback pass. If the cryptex does not
+                # carry it, the build is fine -- only warn, so a good build is
+                # not failed by an entry that some iOS versions do not ship.
+                echo "           ^ note: if present in a cryptex it must be linked to the OS root"
+                ;;
             bin/sh|bin/bash|bin/dash)
                 # iOS removed bash at iOS 11, and on iOS launchd starts Mach-O
                 # binaries from ProgramArguments -- not shell scripts. A missing

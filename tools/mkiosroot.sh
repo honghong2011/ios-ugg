@@ -87,6 +87,59 @@ copy "$work/sysos/root" "$work/root/private/preboot/Cryptexes/OS"
 copy "$work/appos/root" "$work/root/private/preboot/Cryptexes/App"
 
 # ---------------------------------------------------------------------------
+# Cryptex fallbacks: dyld does not search the cryptexes at ignition level 1
+#
+# /System/Cryptexes/{OS,App} are separate volumes on a real device, mounted
+# after early boot. Here both cryptexes are plain directories inside the one
+# volume, but dyld still only looks at the OS root while ignition level is 1.
+# So every file that exists in a cryptex and NOT in the OS root has to be
+# hard-linked to its root path: libobjc-trampolines.dylib,
+# libffi-trampolines.dylib, libstdc++, and the rest of that set.
+#
+# Without this a child process exec's and then dies with
+#   dyld: Library not loaded: /usr/lib/libobjc-trampolines.dylib
+# which reads like a broken image rather than a missing link.
+# ---------------------------------------------------------------------------
+cryptex_links=0
+for c in OS App; do
+	srcroot="$work/root/private/preboot/Cryptexes/$c"
+	[ -d "$srcroot" ] || continue
+	listing="$work/cryptex-$c.list"
+	(cd "$srcroot" && sudo find . ! -type d ! -path "./System/Library/Caches/com.apple.dyld/*") > "$listing"
+	while IFS= read -r f; do
+		f=${f#./}
+		[ -n "$f" ] || continue
+		if ! sudo test -e "$work/root/$f" && ! sudo test -L "$work/root/$f"; then
+			sudo mkdir -p "$work/root/$(dirname "$f")"
+			src="$srcroot/$f"
+			# Linux hfsplus cannot hard-link symlinks: copy those instead.
+			if sudo test -L "$src"; then sudo cp -P "$src" "$work/root/$f"; else sudo ln "$src" "$work/root/$f"; fi
+			cryptex_links=$((cryptex_links + 1))
+		fi
+		done < "$listing"
+
+	rm -f "$listing"
+done
+echo "cryptex fallbacks: ${cryptex_links} path(s) linked into the OS root"
+
+# ---------------------------------------------------------------------------
+# logd's log stores
+#
+# Normally created at restore. logd checks the owner (_logd = 272, not root),
+# the mode, and a .migrated marker; when any of that is wrong it asks a
+# helper to migrate, the helper is not there, and it dies with
+#   BUG IN LIBTRACE: Failed to migrate directory
+# and crash-loops. Three directories, each with its marker.
+# ---------------------------------------------------------------------------
+db="$work/root/private/var/db"
+sudo install -d -o 272 -g 272 -m 0751 "$db/diagnostics"
+sudo install -d -o 272 -g 272 -m 0755 "$db/uuidtext" "$db/diagnostics/timesync"
+for d in diagnostics uuidtext diagnostics/timesync; do
+	sudo install -o 272 -g 272 -m 0644 /dev/null "$db/$d/.migrated"
+done
+echo "logd stores: diagnostics uuidtext diagnostics/timesync (owner 272, .migrated each)"
+
+# ---------------------------------------------------------------------------
 # dyld shared cache
 #
 # On iOS, libSystem exists ONLY inside dyld_shared_cache_arm64. Without a real
@@ -216,22 +269,16 @@ fi
 # so the file is an ordinary XML plist holding a KeyBagKeys data blob.
 # Directory 0700, file 0600, root:wheel, exactly as mido/sweet record.
 # ---------------------------------------------------------------------------
+#
+# The KeyBagKeys blob is "SWEET" in base64. An EMPTY <data/> is untested by
+# both upstream trees and could be rejected as an invalid bag; sweet's
+# working v3+ image and every mido image since carry this exact value.
 kbdir="$work/root/private/var/keybags"
-sudo mkdir -p "$kbdir"
-sudo chmod 700 "$kbdir"
-sudo tee "$kbdir/systembag.kb" >/dev/null <<'KB'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>KeyBagKeys</key>
-	<data>
-	</data>
-</dict>
-</plist>
-KB
-sudo chown 0:0 "$kbdir/systembag.kb"
-sudo chmod 600 "$kbdir/systembag.kb"
+sudo install -d -m 0700 -o 0 -g 0 "$kbdir"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
+	sudo install -m 0600 -o 0 -g 0 /dev/stdin "$kbdir/systembag.kb"
 echo "system keybag: $(wc -c < "$kbdir/systembag.kb" 2>/dev/null || echo 0) bytes at private/var/keybags/systembag.kb"
 
 df -h "$work/root"
