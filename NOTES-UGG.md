@@ -158,6 +158,112 @@ simg2img work/ios16-root.simg - | adb shell "dd of=/dev/block/by-name/userdata b
 
 ---
 
+
+## （2026-11-29 续，第 62 轮补）-- **重要修正：卡上的卷根本不是当前镜像的卷**
+
+上面那节写完后又查到两条硬数据，结论要改。
+
+### A. 镜像自己的 extents（不用碰手机就能拿到）
+
+`gh run download 46131136889 -R honghong2011/ios-ugg -n image-check`
+里的 `hfs-check-sparse.txt` 就是 CI 对**它自己刚构建出来的镜像**跑 `check-hfs-root.py --all` 的输出：
+
+```
+catalog
+  ext0 : block 183682   count 16384
+  ext1 : block 211956   count 8192
+  ext2 : block 1138932  count 8192
+  ext3 : block 1729474  count 8192
+  node size 8192, total nodes 20480, root/leaf 276 / 1..19501
+  all 20480 nodes have a valid descriptor
+free blocks : 1178601, files/folders : 182340 / 136424
+```
+
+### B. 卡上的 extents（从上节四点拟合得出，且与 `tools/check-nodes.py` 记录一致）
+
+| extent | **卡上** | **当前镜像** | 差 |
+|---|---|---|---|
+| ext0 | 183682+16384 | 183682+16384 | **0** |
+| ext1 | 211840+8192 | 211956+8192 | **+116** |
+| ext2 | 1138210+8192 | 1138932+8192 | **+722** |
+| ext3 | 1729287+8192 | 1729474+8192 | **+187** |
+
+**卡上是另一个卷。** 这一条推翻了过去十几轮里所有"把卡和镜像逐字节比"的结论 ——
+在"两个卷是否同一个"没确认之前，逐字节比较必然是"从第一个差异起全都不同"，
+既正确又无用。第 57 轮其实已经发现过一次同样的事，只是后来又滑回去了。
+
+### C. 上一节"4 GiB 刷写溢出"这个结论要降级
+
+两条反证：
+
+1. **ugg 的 aboot 自带溢出检查。** `device-dumps/aboot.img` 的字符串里有
+   `size too large`、`integer overflow occured`、`Chunk data size exceeds partition size`、
+   `Bogus chunk size for chunk type Raw/FILL`、`buffer overreads occured due to invalid sparse header`、
+   甚至 `SPARSECRC-LIST` —— 这是已经带了 LK 那两个溢出补丁 + sparse CRC 的较新 aboot。
+2. **mido 用完全一样的办法刷成功了。** `mido/PORTING_LOG.md`：
+   `fastboot -S 512M flash userdata rootimg\ios16-root.simg`，**刷前没有 erase**，
+   24/24 chunks OKAY，506.9 s，然后第一次开机就 read-write 挂上了。
+
+所以"刷写一定写坏 4 GiB 以上"**没有证据支持**，第 62 轮上半节那个结论作废。
+"好坏分界在 4 GiB"这个观察仍然成立，但它更可能是**"两代镜像的差异从哪儿开始"**，
+而不是刷写器的 32 位溢出。
+
+### D. 现在最站得住的判断
+
+卡上那个卷 **ext0 自洽、ext1 自洽，而 ext2/ext3 坏**（第 44 轮 0104 全节点扫描）。
+一个"整体错位"或"没写全"的卡不会长成这样；这形状是
+**"卷本身是完整的一个卷，但它的 catalog 尾部后来被写坏了"**。
+
+而 mido 的翻车记录正是同一件事（`mido/PORTING_LOG.md` build #17）：
+
+```
+MIDO EMMC: CMD25: transfer error (sts 0x00108002)     <- SDHCI 数据超时，卡在编程
+jnl: ... strategy err 0x5
+end_transaction: only wrote 20480 of 45056 bytes       <- 日志事务只写了一半
+-> 之后 backboardd/lockdownd/lsd 连环崩，HFS 报损坏
+```
+
+他们最后是靠**重刷干净镜像** + **把 eMMC 写超时计数器拉满 / 每次写后 CMD13 轮询 / 失败重试**
+解决的，不是靠改读路径。
+
+对应到我们：`rootrw=1` 的每一次启动都在往这张卡上写（journal 初始化、hotfile btree、
+catalog 增长）。catalog 的 btree 是**向后长**的，新节点落在最后的 extent ——
+正好就是每次坏掉的地方（ext2/ext3，节点 19183..19524，而镜像的叶子链末端是 19501）。
+
+### E. 因此下一步只做一件事，不做猜测
+
+**刷完不要开机，先把卡读回来。**
+
+1. 刷当前 simg（`fastboot -S 256M flash userdata ios16-root.simg`）。
+2. **不 boot**，用现有的 raw 读法读 userdata 的第 0 块（4096 B），看偏移 1024 的卷头：
+   catalog extents 必须等于 `183682 / 211956 / 1138932 / 1729474`，
+   free blocks 必须等于 `1178601`。
+   - 相等 → **刷写是好的**，问题出在开机后的写入（→ 走 F）。
+   - 不相等 → **刷写是坏的**（→ 走 G，那时才需要 raw/adb-dd）。
+3. 再以只读启动（`shim-boot-0108-ro.img`，`rootrw=0`）取一次日志：
+   若仍报同样的 `invalid forward link` → 卡上数据本来就不对；
+   若不再报 → 之前是 rw 写入写坏的。
+
+**F（若刷写是好的）**：镜像里 journal 是 "needs init"，第一次挂载必然要写。
+把镜像做成"journal 已初始化 + 干净卸载"（在构建机里先 rw 挂一次再正常 umount，
+并用 `fsck.hfsplus -fy` 复查），让首次启动的写操作降到最少；
+再考虑首次启动用只读挂载跑通 launchd。
+
+**G（若刷写是坏的）**：才需要 raw。CI 的 `ios16-root-raw` artifact 现在装的是
+`work/ios16-root.simg`（不是 raw！），应当改成上传 `work/ios16-root.img`
+（CI 里本来就有这个 16 GiB raw 文件，直接传即可，不用本地装 simg2img）。
+
+### H. 内核要不要重编
+
+**这一轮不需要。** 日志已经够用：四点拟合把地址计算这条排干净了，
+CI 的 `image-check` 把镜像这条排干净了。
+
+如果后面要重编，只值得加一条：**挂载时无条件打印卷头里的 catalog extents / free blocks /
+totalNodes**（现在只有 `ugcheck=1` 才打，而 ugcheck 要开额外的全节点扫描）。
+两行 printf 就能让以后每份日志直接回答"这张卡上是哪个卷"，不用再做拟合反推。
+
+---
+
 ## （2026-11-27 21:30，第 61 轮）-- **缓存确实在，是我的校验量错了文件**
 
 ### 构建失败给的答案（比成功更有价值）
