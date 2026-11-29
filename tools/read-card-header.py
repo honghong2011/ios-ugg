@@ -89,6 +89,9 @@ def main():
             ext.append((start, count))
     print("catalog size   : %d bytes (%.1f MiB), %d blocks" % (logical, logical / 2**20, totalb))
     print("catalog extents: %s" % "  ".join("%d+%d" % e for e in ext))
+    # Ready to paste into check-nodes.py, which no longer hard-codes them:
+    # the catalogue layout moves whenever the image build changes.
+    print('  -> check-nodes.py --extents "%s"' % " ".join("%d+%d" % e for e in ext))
     return 0
 
 

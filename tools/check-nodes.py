@@ -17,9 +17,47 @@ DEV = "/dev/block/by-name/userdata"
 BLOCK = 4096
 NODE = 8192
 
-# From the card own volume header (read-card-header.py):
-#   183682+16384  211840+8192  1138210+8192  1729287+8192
-EXTS = [(183682, 16384), (211840, 8192), (1138210, 8192), (1729287, 8192)]
+# The catalogue extents come from the CARD own volume header, and they change
+# with every image build: adding the cryptex fallbacks and the logd stores moved
+# ext1/ext2/ext3 from 211840/1138210/1729287 to 212040/1139085/1729667.
+# Hard-coding them made this tool report "the flash did not land" about a
+# perfectly good card -- twice. So they are no longer constants:
+#
+#   python check-nodes.py --extents "183682+16384 212040+8192 ..."
+#   python check-nodes.py --header b0.bin      (decoded by read-card-header.py)
+#   python check-nodes.py --image ios16-root.simg   (take them from the image)
+#
+# With none of those it stops and says so rather than guessing.
+EXTS = None
+
+
+def parse_extents(text):
+    """Parse "start+count start+count ..." into a list of tuples."""
+    out = []
+    for tok in text.replace(",", " ").split():
+        if "+" not in tok:
+            raise SystemExit("bad extent %r, want start+count" % tok)
+        a, b = tok.split("+", 1)
+        out.append((int(a, 0), int(b, 0)))
+    if not out:
+        raise SystemExit("no extents given")
+    return out
+
+
+def extents_from_image(path):
+    """Read the catalogue extents out of an image with check-hfs-root.py."""
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location(
+        "chr", os.path.join(here, "check-hfs-root.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    img = mod.open_image(path)
+    vh = img.read(mod.HFSPLUS_VOLHEADER_OFF, 512)
+    if vh[0:2] not in (b"H+", b"HX"):
+        raise SystemExit("%s is not an HFS+ volume" % path)
+    fork = mod.Fork(vh, mod.CATALOG_FORK_OFF, "catalog")
+    return fork.extents
 
 
 def node_to_block(n):
@@ -40,7 +78,28 @@ def adb(args, timeout=None):
 
 
 def main():
-    nodes = [int(a) for a in sys.argv[1:] if a.isdigit()] or [19183, 19203, 19477, 19524]
+    global EXTS
+    argv = sys.argv[1:]
+    # Parse the extent sources first, then treat the rest as node numbers.
+    for i, a in enumerate(argv):
+        if a == "--extents" and i + 1 < len(argv):
+            EXTS = parse_extents(argv[i + 1])
+        elif a.startswith("--extents="):
+            EXTS = parse_extents(a.split("=", 1)[1])
+        elif a == "--image" and i + 1 < len(argv):
+            EXTS = extents_from_image(argv[i + 1])
+        elif a.startswith("--image="):
+            EXTS = extents_from_image(a.split("=", 1)[1])
+    if EXTS is None:
+        print("No catalogue extents given, and they change with every image")
+        print("build. Give one of:")
+        print('  --image ios16-root.simg      (read them from the image being flashed)')
+        print('  --extents "183682+16384 212040+8192 ..."')
+        print("  (read-card-header.py prints the card extents in that form)")
+        return 2
+    print("catalogue extents:", " ".join("%d+%d" % e for e in EXTS))
+
+    nodes = [int(a) for a in argv if a.isdigit()] or [19183, 19203, 19477, 19524]
     here = os.path.dirname(os.path.abspath(__file__))
     script = os.path.join(here, "ugg-probe.sh")
     if not os.path.exists(script):
