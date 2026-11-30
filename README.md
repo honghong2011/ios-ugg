@@ -1,4 +1,33 @@
-# ios-sweet
+# ios-ugg — iOS 16 on the Redmi Note 5A Prime (`ugg`)
+
+> ## 🎉 STATUS (2026-11-29): **the iOS desktop boots on the phone.**
+>
+> Port of the [ios-sweet](https://github.com/dipa-studio/ios-sweet) approach to the
+> Xiaomi Redmi Note 5A Prime (`ugg`, MSM8940 / PMI8937, 8× Cortex-A53, eMMC),
+> following the route proven on [ios-mido](https://github.com/tarodib/ios-mido).
+>
+> | | |
+> |---|---|
+> | **Boots to** | Apple logo → **lock screen / clock desktop** |
+> | **Userland** | launchd, backboardd, SpringBoard, all boot tasks; no panic |
+> | **Touch** | driver registered and opened by backboardd, **polling not enabled yet** — this is the only remaining goal |
+> | **Root** | journaled HFSX in `userdata` (eMMC, own SDHCI PIO driver) |
+>
+> The route to this state, in the order each wall fell, is in
+> [`NOTES-UGG.md`](NOTES-UGG.md) (newest entry first) and [`../HANDOFF.md`](../HANDOFF.md).
+>
+> **The one lesson worth carrying over:** every long stall in this port was a
+> *false alarm from our own tooling* — a checker reporting a present file as
+> missing, a parser reporting its own failure as absent data, a log that printed
+> only the first 12 I/O operations being read as "no further I/O happened".
+> When a check fails here, first ask whether it can see, before concluding.
+>
+> The text below describes **sweet**, the upstream project this forks. It is kept
+> for reference; the ugg differences are in `docs/` and the notes.
+
+---
+
+# Upstream: ios-sweet
 
 **Apple's iOS 16 running on a Redmi Note 10 Pro.**
 

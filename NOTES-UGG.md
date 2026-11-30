@@ -1,6 +1,132 @@
 # iOS 16 on ugg (Redmi Note 5A, MSM8937) — working notes
 
-## ★★★★★ 最新（2026-11-29，第 64 轮）-- **ERR5 已过，进了用户态；新卡点是 keybagd（修复已推 CI）**
+## 🎉🎉🎉 ★★★★★ 最新（2026-11-29，第 65 轮）-- **成功进入 iOS 桌面！里程碑达成**
+
+> **2026-11-29 晚实测成功。** 手机：Redmi Note 5A Prime (ugg / MSM8940)。
+> 刷了 CI 镜像 `46246151318`，`fastboot boot shim-boot-0107-notouch.img`，
+> 等了约 40–60 分钟，**Apple logo → 锁屏时钟桌面**。
+> 日志：`first-successful-start-107-26-11-29.txt`（6670 行，432 KB）。
+
+### 看到的画面（两张用户照片为证）
+
+1. **Apple logo**（白苹果，居中）
+2. **锁屏桌面**：左上 `iPhone` 载波位，`Wednesday, December 31`，大字 `4:53`（红色时钟），
+   底部无 Home 键（iPhone 身份生效，手势 UI）
+
+### 日志证明的东西（逐条）
+
+**1. keybagd 过了 —— 这是上一个卡点**
+```
+****** IN MKB_INIT ****
+MKB_INIT: mount is with NO CPROTECT:0x1480d000 on  (/private/var/)
+MKB_INIT: mount point (/private/var/) does not support Data Protection
+MKB_INIT: System Keybag loaded
+****** DONE MKB_INIT ****
+```
+对比上一轮失败日志：`FATAL KEYBAG ERROR: kb_load` → `REBOOTING INTO RECOVERY MODE`。
+**`mkiosroot.sh` 里补的 `systembag.kb`（`U1dFRVQ=` / 227 字节 / 0600 root）生效了。**
+
+**2. 完整的 launchd 启动任务链跑完了**
+```
+exec launchd
+(mount-phase-1)  exec mount / mount_hfs
+(data-protection) exec seputil
+(finish-obliteration) exec mobile_obliterator
+(detect-installed-roots) (commit-boot-mode)
+(mount-phase-2) exec mount
+(init-with-data-volume) exec MSUEarlyBootTask
+(fips) exec cc_fips_test          <- FIPS POST 全过
+(keybag) exec keybagd             <- ★ 过了
+(usermanagerd) exec usermanagerd
+exec launchd_cache_loader
+exec tzinit / FinishRestoreFromBackup / finish_demo_restore / sysstatuscheck / prng_seedctl
+```
+
+**3. SpringBoard + backboardd 都在跑，没有 panic**
+```
+exec SpringBoard
+exec backboardd
+SMP SpringBoard[26] slide 0x3d930000 mh 0x100b10000
+SMP backboardd[56] slide 0x3d930000 mh 0x100b38000
+```
+日志一直跑到 `UGG tick 1056`（≈17.6 分钟）仍在输出，**`panic` 一次都没有**
+（全文件搜索 `panic` 只命中 `exec DumpPanic` 这个守护进程名）。
+
+**4. 显示链路完整**
+```
+SWEET FB: UGG vsync 15 Hz, panel copy every 1 vsync
+SWEET FB: AppleCLCD 720x1280 stride 2880 at 0x90000000, default surface 1, presented as 750x1334
+IOK backboardd: open AppleCLCD type 0 -> 0x0
+SWEET FB: backboardd sel 57/15/22/29/33/79 ... -> 0x0
+```
+backboardd 成功打开 `AppleCLCD` 并调用 IOMobileFramebuffer 一系列 selector。
+
+**5. HID 服务注册并可被打开**
+```
+SWEET HID: touch registered
+SWEET HID: buttons registered (test every 0 s)
+IOK backboardd: open SweetHIDTouch  type 1702065507 -> 0x0
+SWEET HID: SweetHIDTouch open by IOHIDEventServiceUserClient -> 1
+IOK backboardd: open SweetHIDButtons type 1702065507 -> 0x0
+SWEET HID: SweetHIDButtons open by IOHIDEventServiceUserClient -> 1
+```
+
+### 当前唯一缺的东西：触摸
+
+**`UGG INPUT: disabled (ugginput=0)`**（日志第 605 行）。
+
+两个原因叠加：
+1. `ugg_input.c` 里默认值是 `int enabled = 0;`（第 524 行，之前为防止触摸驱动拖死启动而关掉）；
+2. 实际 boot-args（日志第 722 行）里**没有 `ugginput=1`**：
+```
+debug=0xc serial=3 cpus=1 keepsyms=1 -v -noprogress rd=ufsroot0 ufsrw=1 rootrw=1
+unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin wdt=-1
+launchd_unsecure_cache=1 sweetfb_noconsole=1 sweetfb_hz=30 ugg_vcscale=2
+```
+
+**所以触摸不是“坏了”，是“没开”。** 而且驱动注册的 `SweetHIDTouch` 服务
+backboardd 已经成功打开过——上层链路是通的，缺的只是底层的 GT9xx 轮询没启动。
+
+### 下一步（触摸）
+
+1. 用 `make-image.sh` 带 `EXTRA_CMDLINE="ugginput=1"` 重建 payload（或改默认值）；
+2. 先在 QEMU 里过一遍不 panic；
+3. 上机验证：期望看到 `UGG INPUT: GT9xx product "...." ...` 和触摸事件日志。
+
+⚠️ 历史教训（写进代码注释了，别忘了）：这个驱动曾经默认打开，
+结果是 `vfs_mountroot` 里 512 次无界 SPMI MMIO 读把核挂死、看门狗重启，
+看起来和“死在挂载”一模一样，浪费了三轮。所以现在它被放在挂载**之后**启动。
+重新打开时要保留这个顺序。
+
+### 次要问题（不阻塞桌面）
+
+| 现象 | 影响 |
+|---|---|
+| `CRASH driverkitd[67] sig 9` | 无（driverkitd 在此平台本来就没用）|
+| `CRASH searchd[231] sig 6` | 搜索索引，无桌面影响 |
+| `CRASH PosterBoard[629] sig 5` | 海报墙，无桌面影响 |
+| `bluetoothd / fairplayd.H2` 反复 exec | 无蓝牙/无 SEP，预期内 |
+| 时钟显示 4:53 / 12月31日 | 系统时间未设置（无 RTC 同步），不影响功能 |
+| 启动耗时 40–60 分钟 | 单核 + 单扇区 PIO + 无 GPU，性能问题不是 bug |
+
+### 这一轮成功的完整因果链（回顾）
+
+```
+ERR5 (errno 5)                    <- 老 fastboot 的 sparse 4 GiB 天花板，换 platform-tools 37.0.3 解决
+  ↓
+进入用户态 / launchd 启动          <- 镜像 coreext 全对
+  ↓
+FATAL KEYBAG ERROR                <- mkiosroot.sh 没写 systembag.kb；补 U1dFRVQ= 解决
+  ↓
+CI 权限假警报                     <- keybags 0700 root，检查器非 root；门禁改 sudo + 区分 UNREADABLE
+  ↓
+cryptex / logd 预置                <- 从 sweet 上游补齐三处预置
+  ↓
+🎉 进入 iOS 桌面
+```
+
+---
+## （2026-11-29，第 64 轮）-- **ERR5 已过，进了用户态；新卡点是 keybagd（修复已推 CI）**
 
 ### 第 64 轮补充（18:00）-- 三个预置项：另一个 Agent 的核对结论 + 我的复核
 
