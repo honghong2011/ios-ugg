@@ -1295,10 +1295,10 @@ index 6b926fe..77db8eb 100644
  
 diff --git a/bsd/dev/ugg_input.c b/bsd/dev/ugg_input.c
 new file mode 100644
-index 0000000..d4f1c85
+index 0000000..cf81c2e
 --- /dev/null
 +++ b/bsd/dev/ugg_input.c
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,620 @@
 +/*
 + * UGG (Redmi Note 5A Prime, MSM8940 / Snapdragon 435) input:
 + * Goodix GT9xx touch on BLSP1 QUP3 I2C, plus power / volume keys.
@@ -1389,9 +1389,29 @@ index 0000000..d4f1c85
 +#define GT_REG_STATUS   0x814e      /* bit7 = buffer ready, bits[3:0] = points */
 +#define GT_REG_POINT0   0x814f      /* 8 bytes per point */
 +
-+#define GT_POINTS       5           /* 1 + 8*5 = 41 bytes, one QUP FIFO pass */
-+#define GT_FALLBACK_MAX_X 1200      /* goodix,display-coords */
-+#define GT_FALLBACK_MAX_Y 1920
++#define GT_POINTS       10          /* cfg 0x804c = 0x0a; 1 + 8*10 = 81 bytes per pass */
++/*
++ * Fallback only: used when the live config read at 0x8048 fails.
++ *
++ * These were 1200x1920, taken from mido. That is wrong here, and not by a
++ * little: decoding goodix,cfg-group0 out of this board own device tree
++ * (device-dumps/dt, soc/i2c@78b7000/goodix@5d) gives
++ *
++ *     0x8047 config version  0x52
++ *     0x8048..8049 X max     0x02d0 = 720
++ *     0x804a..804b Y max     0x0500 = 1280
++ *     0x804c    touch number 0x0a   = 10 points
++ *
++ * which is exactly the panel. With the old 1200x1920 fallback every touch
++ * would have been scaled into the top-left 60% of the glass (720*720/1200 =
++ * 432 px wide), and that failure would have looked like a calibration bug
++ * rather than a wrong constant.
++ *
++ * goodix,display-coords is <0 0 1200 1920> in the DT and is NOT the chip
++ * resolution -- it is a panel property the vendor left stale.
++ */
++#define GT_FALLBACK_MAX_X 720
++#define GT_FALLBACK_MAX_Y 1280
 +
 +#define PANEL_W         720
 +#define PANEL_H         1280
@@ -1538,11 +1558,28 @@ index 0000000..d4f1c85
 +	if (e) {
 +		return e;
 +	}
-+	uint16_t r[2] = {
-+		(uint16_t)(T_START | (GT_ADDR << 1) | 1),
-+		(uint16_t)(T_REC | (unsigned)n),
-+	};
-+	return qup_xfer(r, 2, buf, n);
++	/*
++	 * One T_REC tag per byte, not T_REC | n.
++	 *
++	 * A QUP tag is 16 bits wide with T_REC (0x400) as the opcode; the low byte is
++	 * the count. Writing T_REC | n encodes only n & 0xff, so n = 256 becomes 0 and
++	 * any n above 255 is silently wrong. It never bit before because GT_POINTS was
++	 * 5 and a pass read 41 bytes. This chip reports 10 points (cfg 0x804c = 0x0a),
++	 * so a pass is 8*10 = 80 bytes; raising the point count without this fix would
++	 * have turned a working 5-point read into a corrupt 10-point one.
++	 *
++	 * The array is sized for the worst case the callers can ask for (the 81-byte
++	 * point pass) and the length is checked before it is used.
++	 */
++	uint16_t r[1 + 8 * GT_POINTS + 1];
++	if (n < 1 || n > 8 * GT_POINTS + 1) {
++		return EINVAL;
++	}
++	r[0] = (uint16_t)(T_START | (GT_ADDR << 1) | 1);
++	for (int i = 0; i < n; i++) {
++		r[1 + i] = (uint16_t)(T_REC | (i + 1 == n ? 1u : 0u));
++	}
++	return qup_xfer(r, 1 + n, buf, n);
 +}
 +
 +/*
@@ -1805,24 +1842,26 @@ index 0000000..d4f1c85
 +	 * however the digitiser misbehaves now, the root is already up and the log
 +	 * is already being flushed. ugginput=0 still disables it.
 +	 */
-+	/*
-+	 * DEFAULT OFF, and that is a correction, not a preference.
++		/*
++	 * DEFAULT ON, and the ORDER is the safety measure -- not the default.
 +	 *
-+	 * The 2026-11-23 boot log stops one line short of "UGG ROOT MOUNTED":
++	 * This was off, and the reason was real: the 2026-11-23 boot log stopped one
++	 * line short of "UGG ROOT MOUNTED", and this function is the only thing that
++	 * runs between that step and that printf. It printed no UGG INPUT line at
++	 * all, so it died before its first message. A touch driver that can stop the
++	 * desktop appearing cannot be tested on that desktop.
 +	 *
-+	 *     SWEET STEP: vfs_mountroot: mount ok
-+	 *     <nothing>
++	 * What made it safe to turn back on is that it is only ever called AFTER the
++	 * root volume is mounted (sweet_ufs_log_after_mount), and that the two things
++	 * it does first are now bounded: the SPMI PON scan has a wall-clock deadline
++	 * and a count limit, and every QUP transfer waits on a deadline. So the
++	 * desktop is already up, the log is already being flushed, and a misbehaving
++	 * digitiser can only lose touch -- it can no longer cost the boot.
 +	 *
-+	 * and this function is the only thing that runs between that step and that
-+	 * printf. It printed no UGG INPUT line at all, so it died before its first
-+	 * message -- in ml_io_map or the first SPMI read, not in the digitiser driver.
-+	 *
-+	 * Turning it on by default made a touch experiment indistinguishable from a
-+	 * boot failure, which is the mistake this file's header describes three earlier
-+	 * rounds making. A touch driver that stops the desktop appearing cannot be
-+	 * tested on that desktop.
++	 * ugginput=0 still turns it off, for anyone who wants to prove the boot path
++	 * without it.
 +	 */
-+	int enabled = 0;
++	int enabled = 1;
 +	thread_t thread;
 +
 +	if (input_started) {

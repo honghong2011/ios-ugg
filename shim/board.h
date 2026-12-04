@@ -159,7 +159,7 @@
  * Neither is needed to reach iOS: touch matters for USING it, not booting it.
  */
 #ifndef BOARD_TOUCH_RAIL
-#define BOARD_TOUCH_RAIL	0
+#define BOARD_TOUCH_RAIL	1
 #endif
 #ifndef BOARD_PERF_BOOST
 #define BOARD_PERF_BOOST	0

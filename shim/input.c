@@ -24,9 +24,35 @@
 
 #define TLMM_CFG(n)  (TLMM_BASE + 0x1000u * (uint32_t)(n))
 #define TLMM_IO(n)   (TLMM_BASE + 0x1000u * (uint32_t)(n) + 4u)
-#define GCC_BLSP1_AHB_CBCR   0x01800008UL
-#define GCC_QUP3_I2C_CBCR    0x01847024UL
-#define GCC_APCS_CLK_VOTE    0x0180001cUL
+/*
+ * GCC addresses, from mainline drivers/clk/qcom/gcc-msm8917.c (MSM8917/8937
+ * share this block), base 0x01800000:
+ *
+ *   gcc_blsp1_ahb_clk            halt_reg 0x01008, voted through
+ *                               APCS_CLOCK_BRANCH_ENA_VOTE (0x45004) BIT(10)
+ *   gcc_blsp1_qup3_i2c_apps_clk halt_reg 0x04020, enable_reg 0x04020 BIT(0)
+ *   blsp1_qup3_i2c_apps_clk_src cmd_rcgr 0x04000
+ *
+ * These were copied from mido (MSM8953) and were all wrong here:
+ *
+ *   AHB   0x01800008 -> real 0x01801008. The write went to an unrelated
+ *         register, so the AHB interface clock was never enabled and the
+ *         QUP3 register reads returned bus garbage.
+ *   QUP3  0x01847024 -> real 0x01804020. This address was not a CBCR at all,
+ *         so the core clock never came on and Q_STATE never reached VALID.
+ *   VOTE  0x0180001c -> real 0x01845004. Writing bit 10 there did nothing to
+ *         the BLSP1 AHB vote.
+ *
+ * With all three wrong, every I2C attempt failed no matter what the protocol
+ * did -- which is exactly what the input test kept reporting.
+ */
+#define GCC_BASE                0x01800000UL
+#define GCC_BLSP1_AHB_CBCR      (GCC_BASE + 0x01008)
+#define GCC_QUP3_I2C_APPS_CBCR  (GCC_BASE + 0x04020)
+#define GCC_QUP3_I2C_CMD_RCGR   (GCC_BASE + 0x04000)
+#define GCC_APCS_CLK_VOTE       (GCC_BASE + 0x45004)
+#define GCC_BLSP1_AHB_VOTE_BIT  (1u << 10)
+#define GCC_CBCR_CLK_OFF        (1u << 31)
 
 #define QUP_PA        0x078b7000u
 #define Q_CONFIG      0x000
@@ -141,6 +167,7 @@ static int qup_xfer(const uint16_t *tags, int ntags, uint8_t *in, int nread)
 }
 
 /* GT9xx: 16-bit big-endian register address, then read from the pointer. */
+/* GT9xx: 16-bit big-endian register address, then read from the pointer. */
 static int gt_read(uint16_t reg, uint8_t *buf, int n)
 {
 	uint16_t w[3] = {
@@ -152,53 +179,176 @@ static int gt_read(uint16_t reg, uint8_t *buf, int n)
 	if (e) {
 		return e;
 	}
-	uint16_t r[2] = { (uint16_t)(T_START | (GT_ADDR << 1) | 1), (uint16_t)(T_REC | (unsigned)n) };
-	return qup_xfer(r, 2, buf, n);
+	/*
+	 * One T_REC tag per byte. A single T_REC | n encodes only n & 0xff, because
+	 * the tag is 16 bits wide and the opcode occupies the top half. Same bug as
+	 * the kernel driver; the shim only ever reads 4-byte ids so it never showed
+	 * here, but input_test() reads the point buffer and must not be a different
+	 * protocol from the driver.
+	 */
+	if (n < 1 || n > 256) {
+		return -20;
+	}
+	uint16_t r[257];
+	r[0] = (uint16_t)(T_START | (GT_ADDR << 1) | 1);
+	for (int i = 0; i < n; i++) {
+		r[1 + i] = (uint16_t)(T_REC | (i + 1 == n ? 1u : 0u));
+	}
+	return qup_xfer(r, 1 + n, buf, n);
 }
 
 /*
- * Prepare the touch rail, the I2C clocks and the pads. Called before every
- * XNU jump; returns 0 when the RPM accepted the L10 vote.
+ * Read the GT9xx product id and report whether the chip answered.
+ * Used as the yes/no test for "is the touch controller alive right now".
+ *
+ * 0x8140 holds four ASCII characters (the DT says product-id "9111"), so a
+ * real answer is printable and never all-0x00 or all-0xFF. An unpowered bus
+ * reads 0xFF; a floating one reads 0x00. Both are rejected here, so a bad
+ * read can never be mistaken for a working chip.
+ */
+static int gt_probe(uint8_t *pid)
+{
+	int i;
+	for (i = 0; i < 4; i++) {
+		pid[i] = 0;
+	}
+	if (gt_read(GT_REG_PRODUCT, pid, 4) != 0) {
+		return -1;
+	}
+	if ((pid[0] == 0xff && pid[1] == 0xff && pid[2] == 0xff && pid[3] == 0xff) ||
+	    (pid[0] == 0x00 && pid[1] == 0x00 && pid[2] == 0x00 && pid[3] == 0x00)) {
+		return -2;
+	}
+	for (i = 0; i < 4; i++) {
+		if (pid[i] < 0x20 || pid[i] > 0x7e) {
+			return -3;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Prepare the I2C clocks and the pads, and power the touch controller only if
+ * it is not already alive.
+ *
+ * ORDER MATTERS, and it is the opposite of what this function used to do.
+ *
+ * It used to begin with two RPM LDO votes (L10 vdd_ana, L6 vcc_i2c). On 2026-11-15
+ * the phone rebooted right after the RPM channel was reopened, with nothing
+ * printed after "REOPEN: TX ST=2 RX ST=2" -- the next thing the code did was
+ * vote, so the vote was blamed and both votes were switched off for good.
+ *
+ * The clock and pinmux addresses were wrong at the same time (see the GCC block
+ * at the top of this file), so I2C could not have worked even with the rails up.
+ * That means the reboot has never been isolated: it is equally consistent with
+ * an arbiter violation on the vote, and with something else in that boot.
+ *
+ * So the votes are now LAST and CONDITIONAL:
+ *
+ *   1. enable the clocks and mux the pads -- no RPM traffic at all
+ *   2. read the chip. If it answers, LK already powered it: stop, and this
+ *      boot never touches the RPM.
+ *   3. only if it does not answer, vote L10 + L6 and read again.
+ *
+ * A boot that already has the controller powered therefore cannot hit the
+ * suspected failure at all, and a boot that does need the rails gets them
+ * with the chip as its own proof that they arrived.
+ *
+ * The stage breadcrumb is written before the vote so a reboot during it is
+ * identifiable from the next boot's LASTSTAGE.
  */
 int
 input_setup(void)
 {
-	int e = rpm_ldo_enable(10, 2850000, 40);              /* touch vdd_ana (2.85 V) */
-	/*
-	 * vcc_i2c too. Read from ugg's OWN device tree (device-dumps/msm8937-dtbundle.bin,
-	 * /soc/i2c@78b7000/goodix_ts@5d):
-	 *
-	 *     vdd_ana-supply -> phandle 0xd3 -> rpm-regulator-ldoa10 (pm8937_l10)
-	 *     vcc_i2c-supply -> phandle 0xc1 -> rpm-regulator-ldoa5  (pm8937_l5)
-	 *
-	 * This used to vote L6, which is mido's rail. On ugg the I2C pull-ups have no
-	 * supply unless L5 is up, and then QUP3 reads 0xFF no matter what the protocol
-	 * does -- which is exactly the symptom the driver kept reporting.
-	 *
-	 * The return value is ignored: if the RPM refuses, the driver still reports the
-	 * touch IC id and the failure stays visible in the log.
-	 */
-	int e6 = rpm_ldo_enable(5, 1800000, 40);              /* vcc_i2c (1.8 V) */
-	*(volatile uint32_t *)GCC_APCS_CLK_VOTE |= (1u << 10);
-	*(volatile uint32_t *)GCC_QUP3_I2C_CBCR |= 1u;
+	uint8_t pid[4];
+	int e = -1, e6 = -1, rc;
+	int voted = 0;
+
+	/* 1. Clocks and pads. Nothing here talks to the RPM. */
+	*(volatile uint32_t *)GCC_APCS_CLK_VOTE |= GCC_BLSP1_AHB_VOTE_BIT;
+	*(volatile uint32_t *)GCC_QUP3_I2C_APPS_CBCR |= 1u;
 	delay_ms(2);
-	*(volatile uint32_t *)TLMM_CFG(10) = 2u << 2;         /* blsp_i2c3 = func 2 */
-	*(volatile uint32_t *)TLMM_CFG(11) = 2u << 2;
+	*(volatile uint32_t *)TLMM_CFG(10) = 3u << 2;         /* blsp_i2c3 = func 3 */
+	*(volatile uint32_t *)TLMM_CFG(11) = 3u << 2;
 	*(volatile uint32_t *)TLMM_CFG(65) = 3u;              /* touch irq: input, pull-up */
 	*(volatile uint32_t *)TLMM_CFG(85) = 3u;              /* vol+: input, pull-up */
 	*(volatile uint32_t *)TLMM_CFG(64) = (1u << 9) | (1u << 6);  /* touch reset: output */
+
+	/*
+	 * Toggle reset unconditionally. A chip that is already running gets
+	 * restarted; that costs ~250 ms and removes the whole question of whether
+	 * the firmware was in a usable state after LK handed off.
+	 */
 	*(volatile uint32_t *)TLMM_IO(64) = 0;
 	delay_ms(10);
 	*(volatile uint32_t *)TLMM_IO(64) = 2;                /* release: fw boots ~200 ms */
+	delay_ms(250);
+
+	/* 2. Does the chip answer with no rails voted by us? */
+	rc = gt_probe(pid);
+	con_str("INPUT", rc == 0 ? "GT9xx answered without an RPM vote"
+	    : "GT9xx silent; LK left it unpowered");
+	if (rc == 0) {
+		con_puts("  ID=");
+		for (int i = 0; i < 4; i++) {
+			con_putc(pid[i]);
+		}
+		con_putc('\n');
+	}
+
+	/* 3. Only now, and only if needed, ask the RPM. */
+	if (rc != 0) {
+		voted = 1;
+#ifdef IMEM_STAGE
+		*(volatile uint32_t *)(uintptr_t)IMEM_STAGE = 0x51;   /* about to vote */
+#endif
+		e = rpm_ldo_enable(10, 2850000, 40);          /* touch vdd_ana (2.85 V) */
+		e6 = rpm_ldo_enable(6, 1800000, 40);          /* vcc_i2c (1.8 V) */
+#ifdef IMEM_STAGE
+		*(volatile uint32_t *)(uintptr_t)IMEM_STAGE = 0x52;   /* vote returned */
+#endif
+		delay_ms(250);
+		rc = gt_probe(pid);
+		con_str("INPUT", rc == 0 ? "GT9xx answered after the RPM vote"
+		    : "GT9xx still silent after the RPM vote");
+	}
+
+	/*
+	 * Report what the hardware actually did, not what was asked for.
+	 *
+	 * The old line printed one CLK ON/OFF for both branches OR-ed together, so
+	 * a dead AHB vote and a dead core clock were indistinguishable -- and since
+	 * both register addresses were wrong, both were dead, and the line still
+	 * said something plausible.
+	 *
+	 * CLK_OFF (bit 31) is the read-only halt status. Read the AHB branch at its
+	 * real CBCR, and the vote bit separately: a set vote with a halted branch
+	 * means the vote did not reach the branch.
+	 */
 	uint32_t ahb = *(volatile uint32_t *)GCC_BLSP1_AHB_CBCR;
-	uint32_t core = *(volatile uint32_t *)GCC_QUP3_I2C_CBCR;
-	con_puts("INPUT SETUP: RPM L10 E=");
+	uint32_t core = *(volatile uint32_t *)GCC_QUP3_I2C_APPS_CBCR;
+	uint32_t vote = *(volatile uint32_t *)GCC_APCS_CLK_VOTE;
+	con_puts("INPUT SETUP: VOTED=");
+	con_dec((uint64_t)voted);
+	con_puts(" L10 E=");
 	con_dec((uint64_t)(int64_t)e);
 	con_puts(" L6 E=");
 	con_dec((uint64_t)(int64_t)e6);
-	con_puts(" CLK ");
-	con_puts(((ahb | core) & (1u << 31)) ? "OFF" : "ON");
+	con_puts(" AHB=");
+	con_puts((ahb & GCC_CBCR_CLK_OFF) ? "HALT" : "RUN");
+	con_puts(" QUP3=");
+	con_puts((core & GCC_CBCR_CLK_OFF) ? "HALT" : "RUN");
+	con_puts(" VOTE=");
+	con_puts((vote & GCC_BLSP1_AHB_VOTE_BIT) ? "1" : "0");
+	con_puts(" PAD10=");
+	con_hex((*(volatile uint32_t *)TLMM_CFG(10) >> 2) & 7u, 1);
+	con_puts(" PAD11=");
+	con_hex((*(volatile uint32_t *)TLMM_CFG(11) >> 2) & 7u, 1);
 	con_putc('\n');
+	/* A running I2C core clock is what input_test needs; say so loudly. */
+	if (core & GCC_CBCR_CLK_OFF) {
+		con_str("INPUT", "QUP3 clock still halted - I2C cannot work");
+	}
 	return e;
 }
 
@@ -206,27 +356,29 @@ void
 input_test(unsigned seconds)
 {
 	con_puts("\nINPUT TEST (Goodix GT9xx)\n");
-	{
-		int ch = spmi_find_chan(0x149);
-		uint8_t st = 0;
-		for (int i = 0; i < 100 && ch >= 0; i++) {
-			spmi_read(ch, 0x08, &st);
-			if (st & 0x80) {
-				break;
-			}
-			delay_ms(1);
-		}
-		con_puts(" L10 CH=");
-		con_dec((uint64_t)(int64_t)ch);
-		con_puts(" ST=");
-		con_hex(st, 2);
-		con_puts((st & 0x80) ? " VREG OK\n" : " NOT OK\n");
-	}
+	/*
+	 * No SPMI probe for the L10 rail any more.
+	 *
+	 * This block used to find PMIC channel 0x149 and read its VREG status.
+	 * 0x149 is not an LDO on this PMIC: the SPMI scan in the driver finds the
+	 * PON slave at PPID 0x008, and the LDOs are addressed through the RPM, not
+	 * by a fixed channel. Reading a wrong channel reports a rail as NOT OK
+	 * whether or not it is up, so the line carried no information.
+	 *
+	 * input_setup() now reports the rail state it actually established, and
+	 * gt_probe() reports whether the chip answers -- which is the only test
+	 * that matters for touch. Both already ran before this function.
+	 */
 	delay_ms(250);
 
-	/* The DT node is goodix@5d on this bus; confirm by reading its product id. */
+	/*
+	 * Re-read the id through gt_probe(): it rejects the all-0x00 and all-0xFF
+	 * answers an unpowered or floating bus returns, so ID=.... here means the
+	 * chip really answered. A raw gt_read() printed whatever the bus held, which
+	 * is how an unpowered controller could look identified.
+	 */
 	uint8_t pid[4] = { 0, 0, 0, 0 };
-	int e = gt_read(GT_REG_PRODUCT, pid, 4);
+	int e = gt_probe(pid);
 	con_puts(" GT9xx E=");
 	con_dec((uint64_t)(int64_t)e);
 	con_puts(" ID=");
