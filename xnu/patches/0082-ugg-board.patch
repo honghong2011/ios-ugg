@@ -1295,49 +1295,32 @@ index 6b926fe..77db8eb 100644
  
 diff --git a/bsd/dev/ugg_input.c b/bsd/dev/ugg_input.c
 new file mode 100644
-index 0000000..cf81c2e
+index 0000000..3886b28
 --- /dev/null
 +++ b/bsd/dev/ugg_input.c
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,627 @@
 +/*
 + * UGG (Redmi Note 5A Prime, MSM8940 / Snapdragon 435) input:
-+ * Goodix GT9xx touch on BLSP1 QUP3 I2C, plus power / volume keys.
++ * Auto-detects Goodix GT9xx (@0x5d or @0x14) OR FocalTech FT5xxx (@0x38) on
++ * BLSP1 QUP3 I2C, plus power / volume keys.
 + *
-+ * The ugg shim prepares the hardware before XNU starts (shim/input.c
-+ * input_setup): RPM ldoa10 2.85 V (touch vdd_ana), ldoa5 1.8 V (vcc_i2c),
-+ * BLSP1 AHB + QUP3 I2C clocks, gpio10/11 = blsp_i2c3 (mux 2), gpio65 (touch
-+ * irq) as an input, gpio64 (reset) released. This file only polls; it never
-+ * writes the PMIC or the pinmux.
++ * The ugg shim prepares the hardware before XNU starts (shim/input.c):
++ * BLSP1 AHB + QUP3 I2C clocks (GCC 0x01845004 bit 10, 0x01804020 bit 0),
++ * gpio10/11 = blsp_i2c3 (mux 3 on MSM8917/8937/8940), gpio47 = power_ldo HIGH,
++ * gpio64 = reset released, gpio65 = touch irq input pull-up, gpio91 = vol_up
++ * input pull-up. This file only polls; it never writes the PMIC or pinmux.
 + *
-+ * Hardware from ugg's own live device tree (device-dumps/dt):
++ * Verified against ugg's own live device tree (device-dumps/dt):
 + *   soc/i2c@78b7000  compatible qcom,i2c-msm-v2, reg <0x78b7000 0x600>
-+ *   soc/i2c@78b7000/goodix@5d:
-+ *       compatible      goodix,gt9xx     family-id 9   product-id "9111"
-+ *       reg             <0x5d>
-+ *       interrupts      <0x41 2>         = TLMM gpio 65, falling
-+ *       goodix,reset-gpio        gpio 64, active low
-+ *       goodix,irq-gpio          gpio 65
-+ *       goodix,power_ldo-gpio    gpio 47
-+ *       vdd_ana-supply  phandle 0xd3 -> rpm-regulator-ldoa10 (pm8937_l10), 2.85 V
-+ *       vcc_i2c-supply  phandle 0xc1 -> rpm-regulator-ldoa5  (pm8937_l5),  1.8 V
-+ *       goodix,display-coords <0 0 1200 1920>   (max_x 1200, max_y 1920)
-+ *   soc/gpio_keys: vol_up on a TLMM gpio, active low
-+ *   PMI8937 PON: KPDPWR = power, RESIN = volume down
++ *     focaltech@38:  720x1280, irq gpio 65, reset gpio 64, vdd L10, vcc_i2c L6,
++ *                    vkeys y=1350 (x=180/350/540)
++ *     goodix@5d:     cfg-group0 720x1280 10-pt, irq gpio 65, reset gpio 64,
++ *                    power_ldo gpio 47, vdd_ana L10, vcc_i2c L6
++ *   soc/gpio_keys/vol_up: gpio 91 (0x5b), active low
++ *   PM8937 PON @ PPID 0x008: KPDPWR = power, RESIN = volume down
 + *
-+ * vcc_i2c used to be documented (and voted) as regulator-l6. That is mido's
-+ * rail, not ugg's: the supply phandle in this board's own DT resolves to
-+ * rpm-regulator-ldoa5, and with L5 off the QUP3 pull-ups have no supply, so the
-+ * bus reads 0xFF no matter what the protocol does. Verified by parsing
-+ * device-dumps/msm8937-dtbundle.bin (ugg/tools/dtb-find.py), not by copying mido.
-+ *
-+ * The touch IC reports in its own 1200x1920 coordinate space, which is
-+ * larger than this 720x1280 panel, so every point is scaled. The maxima are
-+ * read from the controller's config block at boot rather than hard-coded;
-+ * goodix,display-coords is only the fallback, and uggtouchswap=1 swaps x/y
-+ * if a panel ever reports the other way round.
-+ *
-+ * Events go to SweetHID: sweet_hid_touch(finger, down, x, y),
-+ * sweet_hid_key(key, down) with key 0 power, 1 vol+, 2 vol-, 3 home.
++ * Events go to SweetHID: sweet_hid_touch(finger, down, x, y) in 720x1280 panel
++ * pixels, sweet_hid_key(key, down) with key 0 power, 1 vol+, 2 vol-, 3 home.
 + * Boot-arg ugginput=0 disables the whole poller.
 + */
 +#if defined(UGG_BOARD)
@@ -1357,7 +1340,16 @@ index 0000000..cf81c2e
 +void ugg_input_init(void);
 +
 +#define QUP_PA          0x078b7000u
++#define GCC_AHB_PAGE    0x01801000u
++#define GCC_AHB_OFF     0x008u          /* GCC_BLSP1_AHB_CBCR = 0x01801008 */
++#define GCC_QUP3_PAGE   0x01804000u
++#define GCC_QUP3_OFF    0x020u          /* GCC_QUP3_I2C_APPS_CBCR = 0x01804020 */
++#define GCC_CBCR_OFF    (1u << 31)
++
 +#define TLMM_PA(n)      (0x01000000u + 0x1000u * (n))
++#define GPIO_TS_IRQ     65u
++#define GPIO_VOL_UP     91u             /* 0x5b in ugg's live DT */
++
 +#define SPMI_CORE_PA    0x0200f000u
 +#define SPMI_OBS_PA     0x02c00000u
 +
@@ -1382,55 +1374,41 @@ index 0000000..cf81c2e
 +#define T_STOP          (3u << 8)
 +#define T_REC           (4u << 8)
 +
-+/* Goodix GT9xx on the BLSP1 QUP3 bus (the DT node is goodix@5d). */
-+#define GT_ADDR         0x5d
-+#define GT_REG_CONFIG   0x8047      /* 186-byte config block */
-+#define GT_REG_PRODUCT  0x8140      /* 4 ASCII characters, e.g. "9111" */
-+#define GT_REG_STATUS   0x814e      /* bit7 = buffer ready, bits[3:0] = points */
-+#define GT_REG_POINT0   0x814f      /* 8 bytes per point */
++/* Goodix GT9xx registers */
++#define GT_ADDR_5D      0x5du
++#define GT_ADDR_14      0x14u
++#define GT_REG_CONFIG   0x8047u
++#define GT_REG_PRODUCT  0x8140u
++#define GT_REG_STATUS   0x814eu
++#define GT_REG_POINT0   0x814fu
++#define GT_POINTS       10
 +
-+#define GT_POINTS       10          /* cfg 0x804c = 0x0a; 1 + 8*10 = 81 bytes per pass */
-+/*
-+ * Fallback only: used when the live config read at 0x8048 fails.
-+ *
-+ * These were 1200x1920, taken from mido. That is wrong here, and not by a
-+ * little: decoding goodix,cfg-group0 out of this board own device tree
-+ * (device-dumps/dt, soc/i2c@78b7000/goodix@5d) gives
-+ *
-+ *     0x8047 config version  0x52
-+ *     0x8048..8049 X max     0x02d0 = 720
-+ *     0x804a..804b Y max     0x0500 = 1280
-+ *     0x804c    touch number 0x0a   = 10 points
-+ *
-+ * which is exactly the panel. With the old 1200x1920 fallback every touch
-+ * would have been scaled into the top-left 60% of the glass (720*720/1200 =
-+ * 432 px wide), and that failure would have looked like a calibration bug
-+ * rather than a wrong constant.
-+ *
-+ * goodix,display-coords is <0 0 1200 1920> in the DT and is NOT the chip
-+ * resolution -- it is a panel property the vendor left stale.
-+ */
-+#define GT_FALLBACK_MAX_X 720
-+#define GT_FALLBACK_MAX_Y 1280
++/* FocalTech FT5xxx registers */
++#define FT_ADDR         0x38u
++#define FT_POINTS       2               /* 13-byte reads fit one QUP FIFO pass */
 +
 +#define PANEL_W         720
 +#define PANEL_H         1280
++#define GT_FALLBACK_MAX_X 720
++#define GT_FALLBACK_MAX_Y 1280
 +
-+/*
-+ * PON discovery bounds. The PMIC PON slave is at a low channel number on every
-+ * MSM8937 board seen so far; 64 is well past it. The time budget is the real
-+ * guard: a bus with no clock makes each MMIO read hang, so the loop must be
-+ * able to give up on wall time, not only on count.
-+ */
-+#define UGG_PON_SCAN        64
++#define UGG_PON_SCAN        256         /* qcom,pmic-arb-max-peripherals = 0x100 */
 +#define UGG_PON_BUDGET_US   20000
 +
-+static vm_offset_t qup, gpio65, gpio85, spmi_core, spmi_obs;
++enum ugg_touch_kind {
++	UGG_TOUCH_NONE = 0,
++	UGG_TOUCH_GOODIX = 1,
++	UGG_TOUCH_FOCALTECH = 2,
++};
++
++static vm_offset_t qup, gpio_irq, gpio_volup, spmi_core, spmi_obs;
 +static int pon_chan = -1;
 +static bool input_started;
 +static int input_chan;
++static int touch_kind = UGG_TOUCH_NONE;
++static uint8_t gt_addr = GT_ADDR_5D;
 +static int gt_max_x = GT_FALLBACK_MAX_X, gt_max_y = GT_FALLBACK_MAX_Y;
-+static int gt_swap_xy = -1;         /* -1 = decide once the maxima are known */
++static int gt_swap_xy = -1;
 +
 +static inline uint32_t rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
 +static inline void wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
@@ -1451,7 +1429,7 @@ index 0000000..cf81c2e
 +	uint64_t end = deadline_us(10000);
 +	while (mach_absolute_time() < end) {
 +		uint32_t v = rd(qup, Q_STATE);
-+		if ((v & ST_VALID) && (v & 3) == s) {
++		if ((v & ST_VALID) && (v & 3u) == s) {
 +			return 0;
 +		}
 +		if (v & ST_VALID) {
@@ -1484,7 +1462,8 @@ index 0000000..cf81c2e
 +		return -11;
 +	}
 +	for (int i = 0; i < ntags; i += 2) {
-+		wr(qup, Q_OUT_FIFO, tags[i] | (i + 1 < ntags ? (uint32_t)tags[i + 1] << 16 : 0));
++		uint32_t w = tags[i] | (i + 1 < ntags ? (uint32_t)tags[i + 1] << 16 : 0);
++		wr(qup, Q_OUT_FIFO, w);
 +	}
 +	int got = 0;
 +	end = deadline_us(20000);
@@ -1492,15 +1471,14 @@ index 0000000..cf81c2e
 +		uint32_t st = rd(qup, Q_I2C_STATUS), op = rd(qup, Q_OPER);
 +		if (st & I2C_ERR_MASK) {
 +			qup_state(0);
-+			return -3;
++			return (st & (1u << 3)) ? -2 : -3;
 +		}
-+		while (got < nread && (op & OP_IN_NOT_EMPTY)) {
++		while (got < nread && (rd(qup, Q_OPER) & OP_IN_NOT_EMPTY)) {
 +			uint32_t v = rd(qup, Q_IN_FIFO);
 +			in[got++] = (uint8_t)v;
 +			if (got < nread) {
 +				in[got++] = (uint8_t)(v >> 16);
 +			}
-+			op = rd(qup, Q_OPER);
 +		}
 +		if (got >= nread && !(op & OP_OUT_NOT_EMPTY) && !(st & (1u << 8))) {
 +			break;
@@ -1510,47 +1488,15 @@ index 0000000..cf81c2e
 +	return got < nread ? -4 : 0;
 +}
 +
-+/*
-+ * GT9xx register read. Unlike the FT5435 (8-bit register address), GT9xx uses
-+ * a 16-bit big-endian register address. The chip keeps its register pointer
-+ * across a STOP, so this is two transfers: point at the register, then read
-+ * from the pointer with a fresh start.
-+ */
-+/*
-+ * Cheap liveness probe before any transfer, with a hard deadline.
-+ *
-+ * Be clear about what this catches, because the name oversells it: ST_VALID is a
-+ * "the status register can be read" bit, so it is set on an idle controller too. This
-+ * therefore only detects the case where Q_STATE reads back without it -- an
-+ * unclocked or wedged bus returning 0 or a stuck value. It does NOT prove the
-+ * controller is initialised, that a transfer can complete, or that the touch chip is
-+ * present.
-+ *
-+ * It earns its place because that one case is common here and each qup_xfer() then
-+ * costs two full timeouts on the boot path. The real verdict comes from the
-+ * gt_read(GT_REG_PRODUCT) immediately after, which runs a whole transfer and returns
-+ * an error code.
-+ */
++/* QUP I2C v1: ONE T_REC tag carries the byte count (1..255; 0 = 256). */
 +static int
-+qup_alive(void)
++gt_read_addr(uint8_t addr, uint16_t reg, uint8_t *buf, int n)
 +{
-+	if (!qup) {
-+		return 0;
++	if (n < 1 || n > 255) {
++		return -20;
 +	}
-+	uint64_t end = deadline_us(5000);
-+	while (mach_absolute_time() < end) {
-+		if (rd(qup, Q_STATE) & ST_VALID) {
-+			return 1;
-+		}
-+	}
-+	return 0;
-+}
-+
-+static int
-+gt_read(uint16_t reg, uint8_t *buf, int n)
-+{
 +	uint16_t w[3] = {
-+		(uint16_t)(T_START | (GT_ADDR << 1)),
++		(uint16_t)(T_START | ((unsigned)addr << 1)),
 +		(uint16_t)(reg >> 8),
 +		(uint16_t)(T_STOP | (reg & 0xff)),
 +	};
@@ -1558,82 +1504,93 @@ index 0000000..cf81c2e
 +	if (e) {
 +		return e;
 +	}
-+	/*
-+	 * One T_REC tag per byte, not T_REC | n.
-+	 *
-+	 * A QUP tag is 16 bits wide with T_REC (0x400) as the opcode; the low byte is
-+	 * the count. Writing T_REC | n encodes only n & 0xff, so n = 256 becomes 0 and
-+	 * any n above 255 is silently wrong. It never bit before because GT_POINTS was
-+	 * 5 and a pass read 41 bytes. This chip reports 10 points (cfg 0x804c = 0x0a),
-+	 * so a pass is 8*10 = 80 bytes; raising the point count without this fix would
-+	 * have turned a working 5-point read into a corrupt 10-point one.
-+	 *
-+	 * The array is sized for the worst case the callers can ask for (the 81-byte
-+	 * point pass) and the length is checked before it is used.
-+	 */
-+	uint16_t r[1 + 8 * GT_POINTS + 1];
-+	if (n < 1 || n > 8 * GT_POINTS + 1) {
-+		return EINVAL;
-+	}
-+	r[0] = (uint16_t)(T_START | (GT_ADDR << 1) | 1);
-+	for (int i = 0; i < n; i++) {
-+		r[1 + i] = (uint16_t)(T_REC | (i + 1 == n ? 1u : 0u));
-+	}
-+	return qup_xfer(r, 1 + n, buf, n);
++	uint16_t r[2] = {
++		(uint16_t)(T_START | ((unsigned)addr << 1) | 1u),
++		(uint16_t)(T_REC | (unsigned)n),
++	};
++	return qup_xfer(r, 2, buf, n);
 +}
 +
-+/*
-+ * GT9xx register write: address phase then data, all in one FIFO transfer.
-+ * The last data byte carries T_STOP so the controller generates the STOP.
-+ */
 +static int
-+gt_write(uint16_t reg, const uint8_t *buf, int n)
++gt_read(uint16_t reg, uint8_t *buf, int n)
 +{
-+	uint16_t w[4];
-+	w[0] = (uint16_t)(T_START | (GT_ADDR << 1));
-+	w[1] = (uint16_t)(reg >> 8);
-+	w[2] = n > 0 ? (uint16_t)(reg & 0xff) : (uint16_t)(T_STOP | (reg & 0xff));
-+	if (n <= 0) {
-+		return qup_xfer(w, 3, 0, 0);
++	return gt_read_addr(gt_addr, reg, buf, n);
++}
++
++static int
++gt_write_byte(uint16_t reg, uint8_t val)
++{
++	uint16_t w[4] = {
++		(uint16_t)(T_START | ((unsigned)gt_addr << 1)),
++		(uint16_t)(reg >> 8),
++		(uint16_t)(reg & 0xff),
++		(uint16_t)(T_STOP | val),
++	};
++	return qup_xfer(w, 4, 0, 0);
++}
++
++static int
++ft_read(uint8_t reg, uint8_t *buf, int n)
++{
++	if (n < 1 || n > 255) {
++		return -20;
 +	}
-+	w[3] = (uint16_t)(T_STOP | buf[0]);
-+	int e = qup_xfer(w, 4, 0, 0);
-+	for (int i = 1; i < n; i++) {
-+		uint16_t m[1] = { (uint16_t)(i + 1 == n ? (T_STOP | buf[i]) : buf[i]) };
-+		e = qup_xfer(m, 1, 0, 0);
-+		if (e) {
-+			return e;
++	uint16_t w[2] = {
++		(uint16_t)(T_START | (FT_ADDR << 1)),
++		(uint16_t)(T_STOP | reg),
++	};
++	int e = qup_xfer(w, 2, 0, 0);
++	if (e) {
++		return e;
++	}
++	uint16_t r[2] = {
++		(uint16_t)(T_START | (FT_ADDR << 1) | 1u),
++		(uint16_t)(T_REC | (unsigned)n),
++	};
++	return qup_xfer(r, 2, buf, n);
++}
++
++static int
++gt_probe_addr(uint8_t addr, uint8_t *pid)
++{
++	for (int i = 0; i < 4; i++) {
++		pid[i] = 0;
++	}
++	if (gt_read_addr(addr, GT_REG_PRODUCT, pid, 4) != 0) {
++		return -1;
++	}
++	if ((pid[0] == 0xff && pid[1] == 0xff && pid[2] == 0xff && pid[3] == 0xff) ||
++	    (pid[0] == 0x00 && pid[1] == 0x00 && pid[2] == 0x00 && pid[3] == 0x00)) {
++		return -2;
++	}
++	for (int i = 0; i < 4; i++) {
++		if (pid[i] < 0x20 || pid[i] > 0x7e) {
++			return -3;
 +		}
 +	}
-+	return e;
++	return 0;
 +}
-+/* ---------------- SPMI observer read (PON) ---------------- */
++
++/* ---------------- SPMI PON read-only ---------------- */
 +
 +static bool
 +pon_rt(uint8_t *val)
 +{
-+	if (pon_chan < 0 || !spmi_obs) {
++	if (!spmi_obs) {
 +		return false;
 +	}
-+	wr(spmi_obs, 0x00, (1u << 27) | (0x10u << 4));            /* EXT_READL, 1 byte, reg 0x10 */
++	wr(spmi_obs, 0x00, (1u << 27) | (0x10u << 4));             /* EXT_READL reg 0x10 */
 +	uint64_t end = deadline_us(1000);
 +	uint32_t st = 0;
-+	while (!(st = rd(spmi_obs, 0x08)) && mach_absolute_time() < end) {
++	while (mach_absolute_time() < end && !(st = rd(spmi_obs, 0x08))) {
 +	}
 +	if (st != 1) {
 +		return false;
 +	}
-+	*val = (uint8_t)rd(spmi_obs, 0x18);
++	*val = (uint8_t)(rd(spmi_obs, 0x18) & 0xffu);
 +	return true;
 +}
 +
-+/* ---------------- GT9xx helpers ---------------- */
-+
-+/*
-+ * Read the config block's resolution fields (0x8048 = max_x, 0x804a = max_y)
-+ * so the panel->display mapping is measured, not assumed. Called once from
-+ * the poller and only affects scaling.
-+ */
 +static void
 +gt_read_resolution(void)
 +{
@@ -1646,28 +1603,14 @@ index 0000000..cf81c2e
 +			gt_max_y = (int)my;
 +		}
 +	}
-+	/* The DT's display-coords are the fallback if the config read failed. */
 +	int swap = 0;
 +	if (PE_parse_boot_argn("uggtouchswap", &swap, sizeof(swap)) && swap) {
 +		gt_swap_xy = 1;
 +	} else if (gt_swap_xy < 0) {
-+		/* A panel taller than wide must report max_y as the long axis. */
 +		gt_swap_xy = (gt_max_y >= gt_max_x) ? 0 : 1;
 +	}
 +}
 +
-+/*
-+ * Map a raw report onto the panel. Both functions take the raw value ALREADY
-+ * chosen for the screen axis they produce, so the swap decision lives in exactly
-+ * one place -- the caller -- instead of being made here as well.
-+ *
-+ * It used to be made in both: gt_scale_x() picked its divisor with
-+ * (gt_swap_xy ? gt_max_y : gt_max_x) while the caller also passed ry or rx. The
-+ * two agreed, so nothing was broken, but the same decision written twice means a
-+ * later edit to one silently breaks the other -- and this code cannot be
-+ * exercised on the device yet, so such a break would surface as "touch is
-+ * slightly off" long after the change.
-+ */
 +static int
 +gt_scale_to(int raw, int span, int panel)
 +{
@@ -1678,11 +1621,6 @@ index 0000000..cf81c2e
 +	return v < 0 ? 0 : (v > panel - 1 ? panel - 1 : v);
 +}
 +
-+/*
-+ * Pick the raw axis each screen axis comes from, and the matching maximum.
-+ * This is the ONLY place gt_swap_xy is consulted for coordinates: the scale
-+ * function takes both the value and its span, and never looks at the flag.
-+ */
 +static void
 +gt_axes(int rx, int ry, int *raw_x, int *span_x, int *raw_y, int *span_y)
 +{
@@ -1713,69 +1651,67 @@ index 0000000..cf81c2e
 +static void
 +input_thread(void *arg __unused, wait_result_t wr_ __unused)
 +{
-+	int key_state[3] = {0, 0, 0};
++	int key_state[4] = {0, 0, 0, 0};        /* 0 pwr, 1 vol+, 2 vol-, 3 home */
 +	uint8_t pon_state = 0;
 +	bool fdown[GT_POINTS] = {false};
 +	int fx[GT_POINTS] = {0}, fy[GT_POINTS] = {0};
 +	unsigned logged = 0, errors = 0, reads = 0;
 +
-+	gt_read_resolution();
-+	printf("UGG INPUT: GT9xx max %dx%d, swap %d\n", gt_max_x, gt_max_y, gt_swap_xy);
++	if (touch_kind == UGG_TOUCH_GOODIX) {
++		gt_read_resolution();
++		printf("UGG INPUT: GT9xx@0x%02x max %dx%d, swap %d
++",
++		    gt_addr, gt_max_x, gt_max_y, gt_swap_xy);
++	} else if (touch_kind == UGG_TOUCH_FOCALTECH) {
++		printf("UGG INPUT: FT5xxx@0x38 %dx%d
++", PANEL_W, PANEL_H);
++	}
 +
 +	unsigned ticks = 0;
 +	for (;;) {
-+		/*
-+		 * PON reads are an SPMI transaction, which is orders of magnitude
-+		 * slower than the GPIO reads next to it, and every poll of this thread
-+		 * is a touch-latency budget. Sample the keys once every 8th tick
-+		 * (~64-120 ms) -- far below what a human can notice for a key press --
-+		 * and keep the touch path at full rate.
-+		 */
-+		uint8_t pon = 0;
-+		bool pok = false;
++		/* Keys: sample PON every 8th tick to keep SPMI out of touch latency. */
 +		if ((ticks++ & 7) == 0) {
-+			pok = pon_rt(&pon);
-+			if (pok) {
++			uint8_t pon = 0;
++			if (pon_rt(&pon)) {
 +				pon_state = pon;
 +			}
 +		}
-+		int now[3] = {
-+			pok ? !!(pon_state & 1u) : key_state[0],
-+			!(rd(gpio85, 4) & 1u),
-+			pok ? !!(pon_state & 2u) : key_state[2],
++		int now_keys[3] = {
++			(pon_state & 1) ? 1 : 0,
++			(rd(gpio_volup, 4) & 1u) ? 0 : 1,
++			(pon_state & 2) ? 1 : 0,
 +		};
 +		for (int k = 0; k < 3; k++) {
-+			if (now[k] != key_state[k]) {
-+				key_state[k] = now[k];
-+				printf("UGG INPUT: key %d %s\n", k, now[k] ? "down" : "up");
-+				sweet_hid_key(k, now[k]);
++			if (now_keys[k] != key_state[k]) {
++				key_state[k] = now_keys[k];
++				printf("UGG INPUT: key %d %s
++", k, now_keys[k] ? "down" : "up");
++				sweet_hid_key(k, now_keys[k]);
 +			}
 +		}
 +
-+		/* touch: poll while the IRQ line is low or a finger is still down */
-+		bool irq = !(rd(gpio65, 4) & 1u);
++		bool irq = !(rd(gpio_irq, 4) & 1u);
 +		bool any = false;
 +		for (int i = 0; i < GT_POINTS; i++) {
 +			any |= fdown[i];
 +		}
-+		if (irq || any) {
++
++		if (touch_kind == UGG_TOUCH_GOODIX && (irq || any)) {
 +			uint8_t st = 0;
 +			int e = gt_read(GT_REG_STATUS, &st, 1);
 +			if (e) {
 +				if ((errors++ % 500) == 0) {
-+					printf("UGG INPUT: touch status read error %d\n", e);
++					printf("UGG INPUT: GT status read error %d
++", e);
 +				}
 +			} else if (st & 0x80) {
-+				/* Buffer ready: read every point the chip latched. */
 +				unsigned n = st & 0x0f;
 +				uint8_t b[8 * GT_POINTS];
 +				if (n > GT_POINTS) {
 +					n = GT_POINTS;
 +				}
 +				e = n ? gt_read(GT_REG_POINT0, b, (int)(8 * n)) : 0;
-+				/* Always acknowledge, even when the read failed. */
-+				uint8_t zero = 0;
-+				(void)gt_write(GT_REG_STATUS, &zero, 1);
++				(void)gt_write_byte(GT_REG_STATUS, 0);
 +				if (e == 0) {
 +					bool seen[GT_POINTS] = {false};
 +					for (unsigned t = 0; t < n; t++) {
@@ -1795,7 +1731,8 @@ index 0000000..cf81c2e
 +							sweet_hid_touch((int)id, 1, x, y);
 +							if (logged < 8) {
 +								logged++;
-+								printf("UGG INPUT: touch %u raw %d,%d -> %d,%d\n",
++								printf("UGG INPUT: touch %u raw %d,%d -> %d,%d
++",
 +								    id, rx, ry, x, y);
 +							}
 +						}
@@ -1811,13 +1748,82 @@ index 0000000..cf81c2e
 +					}
 +				}
 +				if ((reads++ % 60000) == 0) {
-+					printf("UGG INPUT: %u reports, %u errors\n", reads, errors);
++					printf("UGG INPUT: %u reports, %u errors
++", reads, errors);
 +				}
 +			} else {
-+				/* Not ready: nothing latched, so nothing to acknowledge. */
 +				reads++;
 +			}
++		} else if (touch_kind == UGG_TOUCH_FOCALTECH && (irq || any || key_state[3])) {
++			uint8_t b[1 + 6 * FT_POINTS];
++			int e = ft_read(0x02, b, sizeof(b));
++			if (e) {
++				if ((errors++ % 500) == 0) {
++					printf("UGG INPUT: FT read error %d
++", e);
++				}
++			} else {
++				unsigned n = b[0] & 0x0f;
++				if (n > FT_POINTS) {
++					n = FT_POINTS;
++				}
++				bool seen[FT_POINTS] = {false};
++				int home_now = 0;
++				for (unsigned t = 0; t < n; t++) {
++					const uint8_t *p = b + 1 + 6 * t;
++					unsigned ev = p[0] >> 6;
++					int x = (int)(((unsigned)(p[0] & 0x0f) << 8) | p[1]);
++					unsigned id = p[2] >> 4;
++					int y = (int)(((unsigned)(p[2] & 0x0f) << 8) | p[3]);
++					if (ev == 1) {
++						continue;       /* lift-up */
++					}
++					if (y >= PANEL_H) {
++						/* Capacitive home button (DT: y=1350, x=350) */
++						if (x >= 240 && x <= 460) {
++							home_now = 1;
++						}
++						continue;
++					}
++					if (id >= FT_POINTS) {
++						continue;
++					}
++					if (x < 0) x = 0;
++					if (x >= PANEL_W) x = PANEL_W - 1;
++					if (y < 0) y = 0;
++					if (y >= PANEL_H) y = PANEL_H - 1;
++					seen[id] = true;
++					if (!fdown[id] || x != fx[id] || y != fy[id]) {
++						sweet_hid_touch((int)id, 1, x, y);
++						if (logged < 8) {
++							logged++;
++							printf("UGG INPUT: FT touch %u %d,%d
++", id, x, y);
++						}
++					}
++					fdown[id] = true;
++					fx[id] = x;
++					fy[id] = y;
++				}
++				for (int i = 0; i < FT_POINTS; i++) {
++					if (fdown[i] && !seen[i]) {
++						sweet_hid_touch(i, 0, fx[i], fy[i]);
++						fdown[i] = false;
++					}
++				}
++				if (home_now != key_state[3]) {
++					key_state[3] = home_now;
++					printf("UGG INPUT: key 3 (home) %s
++", home_now ? "down" : "up");
++					sweet_hid_key(3, home_now);
++				}
++				if ((reads++ % 60000) == 0) {
++					printf("UGG INPUT: %u reports, %u errors
++", reads, errors);
++				}
++			}
 +		}
++
 +		any = false;
 +		for (int i = 0; i < GT_POINTS; i++) {
 +			any |= fdown[i];
@@ -1829,38 +1835,6 @@ index 0000000..cf81c2e
 +void
 +ugg_input_init(void)
 +{
-+	/*
-+	 * ON by default, but only ever called AFTER the root volume is mounted
-+	 * (sweet_ufs_log_after_mount). It used to run at the tail of
-+	 * sweet_ufs_init(), i.e. before vfs_mountroot, and its first act was 512
-+	 * unbounded SPMI MMIO reads: with no bus response that hangs the core and
-+	 * the APSS watchdog reboots the phone, which looked exactly like dying
-+	 * before the mount. Three rounds were spent inside vfs_mountroot because of
-+	 * it.
-+	 *
-+	 * Starting it after the mount keeps that failure mode out of the boot path:
-+	 * however the digitiser misbehaves now, the root is already up and the log
-+	 * is already being flushed. ugginput=0 still disables it.
-+	 */
-+		/*
-+	 * DEFAULT ON, and the ORDER is the safety measure -- not the default.
-+	 *
-+	 * This was off, and the reason was real: the 2026-11-23 boot log stopped one
-+	 * line short of "UGG ROOT MOUNTED", and this function is the only thing that
-+	 * runs between that step and that printf. It printed no UGG INPUT line at
-+	 * all, so it died before its first message. A touch driver that can stop the
-+	 * desktop appearing cannot be tested on that desktop.
-+	 *
-+	 * What made it safe to turn back on is that it is only ever called AFTER the
-+	 * root volume is mounted (sweet_ufs_log_after_mount), and that the two things
-+	 * it does first are now bounded: the SPMI PON scan has a wall-clock deadline
-+	 * and a count limit, and every QUP transfer waits on a deadline. So the
-+	 * desktop is already up, the log is already being flushed, and a misbehaving
-+	 * digitiser can only lose touch -- it can no longer cost the boot.
-+	 *
-+	 * ugginput=0 still turns it off, for anyone who wants to prove the boot path
-+	 * without it.
-+	 */
 +	int enabled = 1;
 +	thread_t thread;
 +
@@ -1870,33 +1844,31 @@ index 0000000..cf81c2e
 +	input_started = true;
 +	PE_parse_boot_argn("ugginput", &enabled, sizeof(enabled));
 +	if (!enabled) {
-+		printf("UGG INPUT: disabled (ugginput=0)\n");
++		printf("UGG INPUT: disabled (ugginput=0)
++");
 +		return;
 +	}
-+	qup = ml_io_map(QUP_PA, 0x1000);
-+	gpio65 = ml_io_map(TLMM_PA(65), 0x1000);
-+	gpio85 = ml_io_map(TLMM_PA(85), 0x1000);
++
++	gpio_irq = ml_io_map(TLMM_PA(GPIO_TS_IRQ), 0x1000);
++	gpio_volup = ml_io_map(TLMM_PA(GPIO_VOL_UP), 0x1000);
 +	spmi_core = ml_io_map(SPMI_CORE_PA, 0x1000);
-+	if (!qup || !gpio65 || !gpio85 || !spmi_core) {
-+		printf("UGG INPUT: MMIO mapping failed\n");
++	if (!gpio_irq || !gpio_volup || !spmi_core) {
++		printf("UGG INPUT: MMIO mapping failed
++");
 +		return;
 +	}
-+	/*
-+	 * Find the PON slave by PPID. The scan is bounded twice over: at most
-+	 * UGG_PON_SCAN channels, and it gives up entirely after UGG_PON_BUDGET,
-+	 * because a wedged SPMI bus makes every read hang and this runs on the
-+	 * boot path.
-+	 */
++
++	/* Bounded PON scan (PPID 0x008). */
 +	{
 +		uint64_t end = deadline_us(UGG_PON_BUDGET_US);
-+		int limit = UGG_PON_SCAN;
-+		for (int i = 0; i < limit; i++) {
++		for (int i = 0; i < UGG_PON_SCAN; i++) {
 +			if (((rd(spmi_core, 0x800 + 4u * (uint32_t)i) >> 8) & 0xfff) == 0x008) {
 +				pon_chan = i;
 +				break;
 +			}
 +			if (mach_absolute_time() > end) {
-+				printf("UGG INPUT: SPMI scan timed out at channel %d\n", i);
++				printf("UGG INPUT: SPMI scan timed out at channel %d
++", i);
 +				break;
 +			}
 +		}
@@ -1904,16 +1876,51 @@ index 0000000..cf81c2e
 +	if (pon_chan >= 0) {
 +		spmi_obs = ml_io_map(SPMI_OBS_PA + 0x8000u * (uint32_t)pon_chan, 0x1000);
 +	}
-+	uint8_t pid[4] = {0};
-+	if (!qup_alive()) {
-+		printf("UGG INPUT: QUP3 does not respond; touch left disabled\n");
-+		return;
++
++	/*
++	 * Check GCC CBCRs BEFORE touching QUP3 MMIO. Reading an unclocked QUP
++	 * on MSM8937/8940 hangs the AHB fabric and causes a watchdog reboot.
++	 */
++	vm_offset_t gcc_ahb = ml_io_map(GCC_AHB_PAGE, 0x1000);
++	vm_offset_t gcc_qup3 = ml_io_map(GCC_QUP3_PAGE, 0x1000);
++	uint32_t ahb_sts = gcc_ahb ? rd(gcc_ahb, GCC_AHB_OFF) : GCC_CBCR_OFF;
++	uint32_t qup_sts = gcc_qup3 ? rd(gcc_qup3, GCC_QUP3_OFF) : GCC_CBCR_OFF;
++	if ((ahb_sts | qup_sts) & GCC_CBCR_OFF) {
++		printf("UGG INPUT: QUP3 clocks OFF (ahb=0x%08x qup3=0x%08x); keys only
++",
++		    ahb_sts, qup_sts);
++	} else {
++		qup = ml_io_map(QUP_PA, 0x1000);
++		if (qup) {
++			uint8_t pid[4] = {0};
++			uint8_t ftid = 0;
++			if (gt_probe_addr(GT_ADDR_5D, pid) == 0) {
++				touch_kind = UGG_TOUCH_GOODIX;
++				gt_addr = GT_ADDR_5D;
++				printf("UGG INPUT: detected Goodix@0x5d "%c%c%c%c"
++",
++				    pid[0], pid[1], pid[2], pid[3]);
++			} else if (gt_probe_addr(GT_ADDR_14, pid) == 0) {
++				touch_kind = UGG_TOUCH_GOODIX;
++				gt_addr = GT_ADDR_14;
++				printf("UGG INPUT: detected Goodix@0x14 "%c%c%c%c"
++",
++				    pid[0], pid[1], pid[2], pid[3]);
++			} else if (ft_read(0xa3, &ftid, 1) == 0 && ftid != 0x00 && ftid != 0xff) {
++				touch_kind = UGG_TOUCH_FOCALTECH;
++				printf("UGG INPUT: detected FocalTech@0x38 id=0x%02x
++", ftid);
++			} else {
++				printf("UGG INPUT: no touch IC answered (tried 0x5d, 0x14, 0x38)
++");
++			}
++		}
 +	}
-+	int e = gt_read(GT_REG_PRODUCT, pid, 4);
-+	printf("UGG INPUT: GT9xx product \"%c%c%c%c\" (err %d), PON chan %d, vol+ gpio85=%u\n",
-+	    pid[0] ? pid[0] : '?', pid[1] ? pid[1] : '?', pid[2] ? pid[2] : '?',
-+	    pid[3] ? pid[3] : '?', e, pon_chan, rd(gpio85, 4) & 1u);
-+	/* Above user threads: a starved poller would add its own delay to every touch. */
++
++	printf("UGG INPUT: ready (touch=%d, PON chan %d, vol+ gpio91=%u)
++",
++	    touch_kind, pon_chan, rd(gpio_volup, 4) & 1u);
++
 +	if (kernel_thread_start_priority(input_thread, 0, 81, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	}

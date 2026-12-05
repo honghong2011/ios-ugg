@@ -16,7 +16,7 @@ static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; 
 
 int spmi_find_chan(uint32_t ppid)
 {
-	for (int i = 0; i < 512; i++)
+	for (int i = 0; i < 256; i++)
 		if (((rd32(SPMI_CORE + 0x800 + 4 * i) >> 8) & 0xfff) == ppid)
 			return i;
 	return -1;

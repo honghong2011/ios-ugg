@@ -624,6 +624,13 @@ void shim_main(uint64_t dtb)
 	 * falls through to the probe.
 	 */
 	if (why[0] == 'n' || why[0] == 'b') {
+#if defined(BOARD_UGG) && BOARD_TOUCH_RAIL
+		input_test(20);
+		con_skip();
+		con_str("TOUCH", "hold POWER to reboot");
+		for (;;)
+			__asm__ volatile("wfe");
+#else
 		extern void probe_main(uint64_t dtb, const char *reason);
 		probe_main(dtb, why);
 		con_skip();
@@ -632,6 +639,7 @@ void shim_main(uint64_t dtb)
 		con_str("PROBE", "hold POWER to reboot");
 		for (;;)
 			__asm__ volatile("wfe");
+#endif
 	}
 	/*
 	 * Do NOT reset here. This was the restart that destroyed every previous
