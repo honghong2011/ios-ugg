@@ -1295,7 +1295,7 @@ index 6b926fe..77db8eb 100644
  
 diff --git a/bsd/dev/ugg_input.c b/bsd/dev/ugg_input.c
 new file mode 100644
-index 0000000..12a0de8
+index 0000000..cec9e2b
 --- /dev/null
 +++ b/bsd/dev/ugg_input.c
 @@ -0,0 +1,608 @@
@@ -1883,12 +1883,12 @@ index 0000000..12a0de8
 +			if (gt_probe_addr(GT_ADDR_5D, pid) == 0) {
 +				touch_kind = UGG_TOUCH_GOODIX;
 +				gt_addr = GT_ADDR_5D;
-+				printf("UGG INPUT: detected Goodix@0x5d "%c%c%c%c"\n",
++				printf("UGG INPUT: detected Goodix@0x5d \"%c%c%c%c\"\n",
 +				    pid[0], pid[1], pid[2], pid[3]);
 +			} else if (gt_probe_addr(GT_ADDR_14, pid) == 0) {
 +				touch_kind = UGG_TOUCH_GOODIX;
 +				gt_addr = GT_ADDR_14;
-+				printf("UGG INPUT: detected Goodix@0x14 "%c%c%c%c"\n",
++				printf("UGG INPUT: detected Goodix@0x14 \"%c%c%c%c\"\n",
 +				    pid[0], pid[1], pid[2], pid[3]);
 +			} else if (ft_read(0xa3, &ftid, 1) == 0 && ftid != 0x00 && ftid != 0xff) {
 +				touch_kind = UGG_TOUCH_FOCALTECH;
