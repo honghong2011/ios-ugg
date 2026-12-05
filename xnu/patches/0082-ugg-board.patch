@@ -1295,10 +1295,10 @@ index 6b926fe..77db8eb 100644
  
 diff --git a/bsd/dev/ugg_input.c b/bsd/dev/ugg_input.c
 new file mode 100644
-index 0000000..3886b28
+index 0000000..12a0de8
 --- /dev/null
 +++ b/bsd/dev/ugg_input.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,608 @@
 +/*
 + * UGG (Redmi Note 5A Prime, MSM8940 / Snapdragon 435) input:
 + * Auto-detects Goodix GT9xx (@0x5d or @0x14) OR FocalTech FT5xxx (@0x38) on
@@ -1659,12 +1659,10 @@ index 0000000..3886b28
 +
 +	if (touch_kind == UGG_TOUCH_GOODIX) {
 +		gt_read_resolution();
-+		printf("UGG INPUT: GT9xx@0x%02x max %dx%d, swap %d
-+",
++		printf("UGG INPUT: GT9xx@0x%02x max %dx%d, swap %d\n",
 +		    gt_addr, gt_max_x, gt_max_y, gt_swap_xy);
 +	} else if (touch_kind == UGG_TOUCH_FOCALTECH) {
-+		printf("UGG INPUT: FT5xxx@0x38 %dx%d
-+", PANEL_W, PANEL_H);
++		printf("UGG INPUT: FT5xxx@0x38 %dx%d\n", PANEL_W, PANEL_H);
 +	}
 +
 +	unsigned ticks = 0;
@@ -1684,8 +1682,7 @@ index 0000000..3886b28
 +		for (int k = 0; k < 3; k++) {
 +			if (now_keys[k] != key_state[k]) {
 +				key_state[k] = now_keys[k];
-+				printf("UGG INPUT: key %d %s
-+", k, now_keys[k] ? "down" : "up");
++				printf("UGG INPUT: key %d %s\n", k, now_keys[k] ? "down" : "up");
 +				sweet_hid_key(k, now_keys[k]);
 +			}
 +		}
@@ -1701,8 +1698,7 @@ index 0000000..3886b28
 +			int e = gt_read(GT_REG_STATUS, &st, 1);
 +			if (e) {
 +				if ((errors++ % 500) == 0) {
-+					printf("UGG INPUT: GT status read error %d
-+", e);
++					printf("UGG INPUT: GT status read error %d\n", e);
 +				}
 +			} else if (st & 0x80) {
 +				unsigned n = st & 0x0f;
@@ -1731,8 +1727,7 @@ index 0000000..3886b28
 +							sweet_hid_touch((int)id, 1, x, y);
 +							if (logged < 8) {
 +								logged++;
-+								printf("UGG INPUT: touch %u raw %d,%d -> %d,%d
-+",
++								printf("UGG INPUT: touch %u raw %d,%d -> %d,%d\n",
 +								    id, rx, ry, x, y);
 +							}
 +						}
@@ -1748,8 +1743,7 @@ index 0000000..3886b28
 +					}
 +				}
 +				if ((reads++ % 60000) == 0) {
-+					printf("UGG INPUT: %u reports, %u errors
-+", reads, errors);
++					printf("UGG INPUT: %u reports, %u errors\n", reads, errors);
 +				}
 +			} else {
 +				reads++;
@@ -1759,8 +1753,7 @@ index 0000000..3886b28
 +			int e = ft_read(0x02, b, sizeof(b));
 +			if (e) {
 +				if ((errors++ % 500) == 0) {
-+					printf("UGG INPUT: FT read error %d
-+", e);
++					printf("UGG INPUT: FT read error %d\n", e);
 +				}
 +			} else {
 +				unsigned n = b[0] & 0x0f;
@@ -1797,8 +1790,7 @@ index 0000000..3886b28
 +						sweet_hid_touch((int)id, 1, x, y);
 +						if (logged < 8) {
 +							logged++;
-+							printf("UGG INPUT: FT touch %u %d,%d
-+", id, x, y);
++							printf("UGG INPUT: FT touch %u %d,%d\n", id, x, y);
 +						}
 +					}
 +					fdown[id] = true;
@@ -1813,13 +1805,11 @@ index 0000000..3886b28
 +				}
 +				if (home_now != key_state[3]) {
 +					key_state[3] = home_now;
-+					printf("UGG INPUT: key 3 (home) %s
-+", home_now ? "down" : "up");
++					printf("UGG INPUT: key 3 (home) %s\n", home_now ? "down" : "up");
 +					sweet_hid_key(3, home_now);
 +				}
 +				if ((reads++ % 60000) == 0) {
-+					printf("UGG INPUT: %u reports, %u errors
-+", reads, errors);
++					printf("UGG INPUT: %u reports, %u errors\n", reads, errors);
 +				}
 +			}
 +		}
@@ -1844,8 +1834,7 @@ index 0000000..3886b28
 +	input_started = true;
 +	PE_parse_boot_argn("ugginput", &enabled, sizeof(enabled));
 +	if (!enabled) {
-+		printf("UGG INPUT: disabled (ugginput=0)
-+");
++		printf("UGG INPUT: disabled (ugginput=0)\n");
 +		return;
 +	}
 +
@@ -1853,8 +1842,7 @@ index 0000000..3886b28
 +	gpio_volup = ml_io_map(TLMM_PA(GPIO_VOL_UP), 0x1000);
 +	spmi_core = ml_io_map(SPMI_CORE_PA, 0x1000);
 +	if (!gpio_irq || !gpio_volup || !spmi_core) {
-+		printf("UGG INPUT: MMIO mapping failed
-+");
++		printf("UGG INPUT: MMIO mapping failed\n");
 +		return;
 +	}
 +
@@ -1867,8 +1855,7 @@ index 0000000..3886b28
 +				break;
 +			}
 +			if (mach_absolute_time() > end) {
-+				printf("UGG INPUT: SPMI scan timed out at channel %d
-+", i);
++				printf("UGG INPUT: SPMI scan timed out at channel %d\n", i);
 +				break;
 +			}
 +		}
@@ -1886,8 +1873,7 @@ index 0000000..3886b28
 +	uint32_t ahb_sts = gcc_ahb ? rd(gcc_ahb, GCC_AHB_OFF) : GCC_CBCR_OFF;
 +	uint32_t qup_sts = gcc_qup3 ? rd(gcc_qup3, GCC_QUP3_OFF) : GCC_CBCR_OFF;
 +	if ((ahb_sts | qup_sts) & GCC_CBCR_OFF) {
-+		printf("UGG INPUT: QUP3 clocks OFF (ahb=0x%08x qup3=0x%08x); keys only
-+",
++		printf("UGG INPUT: QUP3 clocks OFF (ahb=0x%08x qup3=0x%08x); keys only\n",
 +		    ahb_sts, qup_sts);
 +	} else {
 +		qup = ml_io_map(QUP_PA, 0x1000);
@@ -1897,28 +1883,23 @@ index 0000000..3886b28
 +			if (gt_probe_addr(GT_ADDR_5D, pid) == 0) {
 +				touch_kind = UGG_TOUCH_GOODIX;
 +				gt_addr = GT_ADDR_5D;
-+				printf("UGG INPUT: detected Goodix@0x5d "%c%c%c%c"
-+",
++				printf("UGG INPUT: detected Goodix@0x5d "%c%c%c%c"\n",
 +				    pid[0], pid[1], pid[2], pid[3]);
 +			} else if (gt_probe_addr(GT_ADDR_14, pid) == 0) {
 +				touch_kind = UGG_TOUCH_GOODIX;
 +				gt_addr = GT_ADDR_14;
-+				printf("UGG INPUT: detected Goodix@0x14 "%c%c%c%c"
-+",
++				printf("UGG INPUT: detected Goodix@0x14 "%c%c%c%c"\n",
 +				    pid[0], pid[1], pid[2], pid[3]);
 +			} else if (ft_read(0xa3, &ftid, 1) == 0 && ftid != 0x00 && ftid != 0xff) {
 +				touch_kind = UGG_TOUCH_FOCALTECH;
-+				printf("UGG INPUT: detected FocalTech@0x38 id=0x%02x
-+", ftid);
++				printf("UGG INPUT: detected FocalTech@0x38 id=0x%02x\n", ftid);
 +			} else {
-+				printf("UGG INPUT: no touch IC answered (tried 0x5d, 0x14, 0x38)
-+");
++				printf("UGG INPUT: no touch IC answered (tried 0x5d, 0x14, 0x38)\n");
 +			}
 +		}
 +	}
 +
-+	printf("UGG INPUT: ready (touch=%d, PON chan %d, vol+ gpio91=%u)
-+",
++	printf("UGG INPUT: ready (touch=%d, PON chan %d, vol+ gpio91=%u)\n",
 +	    touch_kind, pon_chan, rd(gpio_volup, 4) & 1u);
 +
 +	if (kernel_thread_start_priority(input_thread, 0, 81, &thread) == KERN_SUCCESS) {

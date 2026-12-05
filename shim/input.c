@@ -295,8 +295,7 @@ static void ldo_diag(const char *name, uint32_t ppid)
 	con_puts(" V=");
 	con_hex(v1, 2);
 	con_hex(v2, 2);
-	con_putc('
-');
+	con_putc('\n');
 }
 
 static void probe_touch_chips(void)
@@ -323,8 +322,7 @@ static void probe_touch_chips(void)
 			for (int i = 0; i < 4; i++) {
 				con_putc((char)pid[i]);
 			}
-			con_putc('
-');
+			con_putc('\n');
 			return;
 		}
 
@@ -339,8 +337,7 @@ static void probe_touch_chips(void)
 			for (int i = 0; i < 4; i++) {
 				con_putc((char)pid[i]);
 			}
-			con_putc('
-');
+			con_putc('\n');
 			return;
 		}
 
@@ -357,8 +354,7 @@ static void probe_touch_chips(void)
 			con_hex(ft[0], 2);
 			con_puts(" A8=");
 			con_hex(ft[1], 2);
-			con_putc('
-');
+			con_putc('\n');
 			return;
 		}
 
@@ -372,8 +368,7 @@ static void probe_touch_chips(void)
 		con_dec((uint64_t)(int64_t)eft);
 		con_puts(" ST=");
 		con_hex(last_status, 8);
-		con_putc('
-');
+		con_putc('\n');
 	}
 
 	/* Leave pads on func 3 (blsp_i2c3 per pinctrl-msm8917.c). */
@@ -422,8 +417,7 @@ input_setup(void)
 	con_hex(core, 8);
 	con_puts(" RCG=");
 	con_hex(rcgr, 8);
-	con_putc('
-');
+	con_putc('\n');
 
 	if ((ahb | core) & GCC_CBCR_CLK_OFF) {
 		con_str("INPUT", "QUP3/AHB clock halted - NOT touching QUP");
@@ -460,8 +454,7 @@ input_setup(void)
 	con_hex(qrd(Q_HW_VER), 8);
 	con_puts(" IO=");
 	con_hex(qrd(Q_IO_MODE), 8);
-	con_putc('
-');
+	con_putc('\n');
 
 	probe_touch_chips();
 
@@ -472,12 +465,9 @@ input_setup(void)
 void
 input_test(unsigned seconds)
 {
-	con_puts("
-=== UGG TOUCH + KEY TEST ===
-");
+	con_puts("\n=== UGG TOUCH + KEY TEST ===\n");
 	if (!g_clks_ok) {
-		con_puts(" CLOCKS OFF - SKIPPING TOUCH LOOP
-");
+		con_puts(" CLOCKS OFF - SKIPPING TOUCH LOOP\n");
 	}
 	if (g_touch_kind == TOUCH_GOODIX) {
 		uint8_t cfg[5] = { 0, 0, 0, 0, 0 };
@@ -490,8 +480,7 @@ input_test(unsigned seconds)
 			con_dec(my);
 			con_puts(" PTS=");
 			con_dec(cfg[4]);
-			con_putc('
-');
+			con_putc('\n');
 		}
 	}
 
@@ -502,10 +491,8 @@ input_test(unsigned seconds)
 	con_dec(*(volatile uint32_t *)TLMM_IO(GPIO_VOL_UP) & 1u);
 	con_puts(" IRQ65=");
 	con_dec(*(volatile uint32_t *)TLMM_IO(GPIO_TS_IRQ) & 1u);
-	con_putc('
-');
-	con_puts(" TOUCH SCREEN / PRESS KEYS NOW...
-");
+	con_putc('\n');
+	con_puts(" TOUCH SCREEN / PRESS KEYS NOW...\n");
 
 	uint64_t end = now() + 19200000ULL * seconds;
 	unsigned lines = 0, points = 0;
@@ -526,8 +513,7 @@ input_test(unsigned seconds)
 			con_dec((keys >> 1) & 1u);
 			con_puts(" VOL-=");
 			con_dec((keys >> 2) & 1u);
-			con_putc('
-');
+			con_putc('\n');
 			last_keys = keys;
 			lines++;
 		}
@@ -556,8 +542,7 @@ input_test(unsigned seconds)
 						con_dec((uint64_t)(int64_t)y);
 						con_puts("]");
 					}
-					con_putc('
-');
+					con_putc('\n');
 					points++;
 					lines++;
 				}
@@ -586,8 +571,7 @@ input_test(unsigned seconds)
 						con_dec(y);
 						con_puts("]");
 					}
-					con_putc('
-');
+					con_putc('\n');
 					if (n) {
 						points++;
 					}
@@ -600,6 +584,5 @@ input_test(unsigned seconds)
 	}
 	con_puts("INPUT TEST DONE (points=");
 	con_dec(points);
-	con_puts(")
-");
+	con_puts(")\n");
 }
